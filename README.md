@@ -2,16 +2,20 @@
 
 [![CI](https://github.com/mindful-time/smells/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mindful-time/smells/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/smells)](https://pypi.org/project/smells/)
+[![PyPI downloads/month](https://api.pepy.tech/personalized-badge/smells?period=month&units=none&left_color=grey&right_color=green&left_text=PyPI%20downloads%2Fmonth)](https://pepy.tech/projects/smells)
 [![npm](https://img.shields.io/npm/v/%40mindful-time%2Fsmells)](https://www.npmjs.com/package/@mindful-time/smells)
+[![npm downloads/month](https://img.shields.io/npm/dm/%40mindful-time%2Fsmells?label=npm%20downloads)](https://www.npmjs.com/package/@mindful-time/smells)
 [![crates.io](https://img.shields.io/crates/v/smells)](https://crates.io/crates/smells)
-[![PyPI downloads/month](https://api.pepy.tech/personalized-badge/smells?period=month&units=none&left_color=grey&right_color=green&left_text=downloads%2Fmonth)](https://pepy.tech/projects/smells)
+[![crates.io downloads (90d)](https://img.shields.io/crates/dr/smells?label=crates.io%20downloads%20%2890d%29)](https://crates.io/crates/smells)
 [![License](https://img.shields.io/github/license/mindful-time/smells)](LICENSE)
 
 **Stop code smells and AI slop before they reach `main`.**
 
-`smells` checks Rust, Python and TypeScript for all 23 [Refactoring.Guru](https://refactoring.guru/refactoring/smells) code smells. It is one native binary, gives the same answer every run, and never executes your code. Point it at `main` and it blocks only the smells your branch adds, so old debt never stops a commit.
+`smells` scans **Rust, Python, and TypeScript** for **23 classic code smells** (28 rules grounded in Fowler & Beck's *Refactoring*, Mäntylä & Lassenius's taxonomy, and Refactoring.Guru, plus CRAP risk scores). It is one fast native binary, gives the exact same result every run, and never executes your code. Point it at `main` with `--base` and it blocks only smells your branch adds or makes worse—no baseline file to maintain, so legacy debt never blocks a commit.
 
-## Install
+## 1. Install
+
+Pick one channel—every one ships the same native binary:
 
 ```sh
 uv tool install smells==0.7.0                                    # Python
@@ -19,11 +23,11 @@ npm install --save-dev --save-exact @mindful-time/smells@0.7.0   # Node
 cargo install --locked --version 0.7.0 smells                    # Rust
 ```
 
-Prebuilt binaries for macOS, Linux and Windows are on the [release page](https://github.com/mindful-time/smells/releases/tag/v0.7.0).
+Standalone binaries for macOS, Linux, and Windows are on the [v0.7.0 release page](https://github.com/mindful-time/smells/releases/tag/v0.7.0).
 
-## Get started
+## 2. Try it in 10 seconds (zero config)
 
-**1. See where you stand.** No config needed:
+Run `smells doctor` in any Rust, Python, or TypeScript repo—no flags or policy file needed:
 
 ```sh
 smells doctor
@@ -42,20 +46,16 @@ Next steps
   1. smells check
 ```
 
-Doctor also checks your setup (policy, Git history, coverage, `AGENTS.md`, CODEOWNERS). If it can't find coverage, it offers to measure it, so CRAP scores use real numbers.
+`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`), prints your 0–100 health score and burndown, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP scores use real numbers.
 
-**2. Add a policy.** Doctor's next steps print the exact command for your language. For Python:
+## 3. Gate your branch
+
+Save a starter policy for your language ([Python](examples/python-quality-policy.json), [TypeScript](examples/typescript-quality-policy.json), or [Rust](examples/quality-policy.json)) and check your branch against `main`:
 
 ```sh
 curl -fsSLo quality-policy.json \
   https://raw.githubusercontent.com/mindful-time/smells/v0.7.0/examples/python-quality-policy.json
-```
 
-Use `typescript-quality-policy.json` for TypeScript or `quality-policy.json` for Rust.
-
-**3. Run the check.**
-
-```sh
 smells check --base origin/main
 ```
 
@@ -66,21 +66,20 @@ Finding Log: smells-findings.log
 Start at the Issue Index, then read every referenced detail.
 ```
 
-Every finding goes to `smells-findings.log`, with blocking findings at the top. Each one says why it matched, how to fix it, and when it's fine to ignore. Add `smells-findings.log` and `lcov.info` to `.gitignore`.
+- Terminal output stays compact; full details go to `smells-findings.log` with blockers at the top.
+- Each finding explains why it matched, links to its reference guide, and includes embedded `when_to_ignore` guidance.
+- Leave off `--base` to check the whole repository. Add `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore`.
 
-Leave off `--base` to check the whole repository.
-
-## Exit codes
+## How blocking works
 
 | Exit | Meaning |
 | ---: | --- |
-| `0` | Nothing blocking. Review findings may still be in the log |
-| `1` | A blocking smell was added or got worse. Fix it |
-| `2` | The scan couldn't finish (bad policy, parse error, shallow clone…). Never treat it as clean |
+| `0` | Clean (no new or worse blocking smells; review warnings may still be in the log) |
+| `1` | A blocking smell was added or got worse—fix it |
+| `2` | The scan couldn't finish (bad policy, parse error, shallow clone, unused ignore…). Never clean |
 
-**Blocking or review.** In the starter policies, Long Method, Long Parameter List, Large Class, Duplicate Code and Dead Code block (`"mode": "required"`). Every other smell is a review finding (`"mode": "report"`) and never fails the check. Set any rule's `mode` to `"required"` to make it block.
-
-**Intentional code.** If the finding's `when_to_ignore` guidance applies, add a comment above the declaration with the rule ID and a reason:
+- **Hard blockers vs. review warnings:** Starter policies block on **Long Method**, **Long Parameter List**, **Large Class**, **Duplicate Code**, and **Dead Code** (`"mode": "required"`). All other smells still run as non-blocking review signals (`"mode": "report"`). Flip any rule to `"required"` in `quality-policy.json` whenever you want it to block.
+- **Ignoring intentional code:** Only when a finding's `when_to_ignore` guidance genuinely applies, place a comment right above the declaration with the exact rule ID and reason (`//` in Rust and TypeScript):
 
 ```python
 # smells: ignore[python.function_arguments] -- stable external API
@@ -88,11 +87,13 @@ def publish(a, b, c, d, e, f, g, h):
     ...
 ```
 
-Rust and TypeScript use `//`. Ignored findings stay in the report, and an unknown or unused ignore exits `2`.
+Ignored findings stay visible in reports. Unknown, malformed, or unused ignores exit `2`.
 
-## Pre-commit
+## Automate (pre-commit, CI, coding agents)
 
-With [`pre-commit`](https://pre-commit.com/), `--staged` scans exactly what you're committing:
+### Pre-commit
+
+`--staged` scans the exact Git index snapshot you are about to commit. With [`pre-commit`](https://pre-commit.com/):
 
 ```yaml
 repos:
@@ -105,17 +106,15 @@ repos:
         pass_filenames: false
 ```
 
-Node projects can use `npx --no-install smells check …`, and Rust projects can call `smells check …` directly.
+Node projects can use `npx --no-install smells check --staged --base HEAD`; Rust projects can call `smells check --staged --base HEAD` directly. A commit that adds a new `smells: ignore` blocks by default so every suppression gets reviewed (commit with `--no-verify` once approved).
 
-A commit that adds a new `smells: ignore` is always blocked, so a person reviews every ignore. Once reviewed, commit with `git commit --no-verify`.
+### CI
 
-## CI
+Copy a fail-closed template from [`examples/ci/`](examples/ci/): [GitHub Actions](examples/ci/github-actions-smells.yml), [Azure Pipelines](examples/ci/azure-pipelines-smells.yml), and [`CODEOWNERS`](examples/ci/CODEOWNERS). Always fetch full history (`fetch-depth: 0`)—shallow clones exit `2` instead of reporting history rules clean. See [CI setup](docs/project-integration.md#ci-gate-templates).
 
-Copy a template from [`examples/ci/`](examples/ci/): [GitHub Actions](examples/ci/github-actions-smells.yml) or [Azure Pipelines](examples/ci/azure-pipelines-smells.yml). Fetch full history (`fetch-depth: 0`); a shallow clone exits `2` rather than passing. More in [CI setup](docs/project-integration.md#ci-gate-templates).
+### Coding agents
 
-## Coding agents
-
-No MCP server or plugin needed. Add this to `AGENTS.md` (and `@AGENTS.md` to `CLAUDE.md` for Claude Code):
+No MCP server or plugin needed—works with Claude Code, Codex, Pi, and any agent that runs CLI commands. Add this to `AGENTS.md` (and `@AGENTS.md` to `CLAUDE.md` for Claude Code):
 
 ```md
 ## Smell review
@@ -123,14 +122,12 @@ No MCP server or plugin needed. Add this to `AGENTS.md` (and `@AGENTS.md` to `CL
 - Run `smells check --base origin/main --report smells-report.json` before reviewing or refactoring code smells.
 - Treat exit code `2` as an incomplete scan, never as clean.
 - Open `smells-findings.log`, start at the Issue Index, and fix every `scanner_error` and `blocking` finding first.
-- Before fixing or ignoring a finding, read its Refactoring.Guru link and `when_to_ignore` guidance.
+- Before fixing or ignoring a finding, read its reference URL and `when_to_ignore` guidance.
 - Add `smells: ignore[exact-rule-id] -- reason` only when that guidance really applies, never just to pass a hook.
-- Make small, behavior-preserving edits, then rerun the tests and `smells check`.
+- Make small, behavior-preserving edits, then rerun tests and `smells check`.
 ```
 
-Works with Claude Code, Codex, Pi and any agent that can run a command.
-
-## What it checks
+## Languages & smells
 
 | Language | Files | Starter policy |
 | --- | --- | --- |
@@ -139,7 +136,7 @@ Works with Claude Code, Codex, Pi and any agent that can run a command.
 | TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | [`typescript-quality-policy.json`](examples/typescript-quality-policy.json) |
 
 <details>
-<summary>All 23 smells, checked in every language</summary>
+<summary>All 23 smells (28 rules), checked in every language</summary>
 
 | Category | Smells |
 | --- | --- |
@@ -149,38 +146,32 @@ Works with Claude Code, Codex, Pi and any agent that can run a command.
 | **Dispensables** | Comments, Duplicate Code, Data Class, Dead Code, Lazy Class, Speculative Generality |
 | **Couplers** | Feature Envy, Inappropriate Intimacy, Incomplete Library Class, Message Chains, Middle Man |
 
+Definitions and provenance are embedded in [`rules/sources-v1.json`](rules/sources-v1.json) and [`rules/concept-catalog-v1.json`](rules/concept-catalog-v1.json) (Fowler & Beck 1e/2e, Mäntylä & Lassenius 2006, Refactoring.Guru, plus research candidates from Lanza–Marinescu 2006 and DECOR 2010).
+
 </details>
 
-Not supported yet: Java, Kotlin, JavaScript and JSX. `smells` sits next to your compiler, type checker, tests and security tools; it doesn't replace them.
+Not supported yet: Java, Kotlin, JavaScript, and JSX. `smells` complements your compiler, type checker, tests, and security tools—it does not replace them.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `smells doctor` | Health score, smell table, setup checks and next steps |
-| `smells check` | Strict scan of the current folder. `--base REF` checks only what changed, `--path DIR` scans another folder |
-| `smells check --staged --base HEAD` | Scan the files staged for commit |
-| `smells policy show` | Show the rules your policy runs |
+| `smells doctor` | Zero-config health score, smell table, burndown, setup checks, and next steps |
+| `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder) |
+| `smells check --staged --base HEAD` | Scan staged files before committing |
+| `smells policy show` | Show active rules and thresholds in your policy |
 | `smells contracts validate` | Validate your policy file |
 | `smells rules` | List every rule in a language pack |
 
-Run `smells <command> --help` for every option.
+Run `smells --help` for every flag.
 
-## Docs
+## Docs & contributing
 
-- [Project integration](docs/project-integration.md): policies, monorepos, tests and migrations, coverage and CRAP, CI
-- [Report format and the `--base` ratchet](docs/report-interface.md)
-- Rule details: [Rust](docs/rust-rule-contracts.md) · [Python](docs/python-rule-contracts.md) · [TypeScript](docs/typescript-rule-contracts.md)
+- [Project integration](docs/project-integration.md): policies, monorepos, test & migration roles, coverage/CRAP, CI
+- [Report format & `--base` ratchet](docs/report-interface.md)
+- Rule contracts: [Rust](docs/rust-rule-contracts.md) · [Python](docs/python-rule-contracts.md) · [TypeScript](docs/typescript-rule-contracts.md)
 - Internals: [Architecture](docs/architecture.md) · [Migration analysis](docs/migration-code-analysis.md) · [Provider evidence](docs/provider-evidence.md) · [Distribution](docs/package-distribution.md) · [Releases](docs/release-process.md) · [Governance](docs/repository-governance.md)
 
-Every package is built from one signed, immutable GitHub Release with checksums and CycloneDX/SPDX SBOMs.
-
-## Contributing
-
-Run the full local gate before committing or pushing. Pull requests come from a fork.
-
-```sh
-make pre-commit-push
-```
+Every package is built from one signed, immutable GitHub Release with checksums and CycloneDX/SPDX SBOMs. Run `make pre-commit-push` before committing or pushing; pull requests come from a fork.
 
 [MIT License](LICENSE)
