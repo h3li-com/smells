@@ -60,9 +60,10 @@ smells check --base origin/main
 ```
 
 ```text
-Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0
+Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | delta: +1 | new_ignores: 0
   F000001 | blocking | python.function_arguments | orders.py:1:1
 Finding Log: smells-findings.log
+Start at the Issue Index, then read every referenced detail.
 ```
 
 Every finding goes to `smells-findings.log`, with blocking findings at the top. Each one says why it matched, how to fix it, and when it's fine to ignore. Add `smells-findings.log` and `lcov.info` to `.gitignore`.
