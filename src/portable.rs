@@ -66,6 +66,8 @@ struct ClassFact {
     operations: usize,
     /// A Python `Enum` subclass, whose members are enumeration values, not fields.
     enumeration: bool,
+    /// Simple names of the classes and interfaces this class extends or implements.
+    bases: Vec<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]

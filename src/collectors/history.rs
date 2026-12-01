@@ -399,6 +399,30 @@ impl<'a> Ownership<'a> {
     }
 }
 
+/// The distinct sets of other owners `path` changed alongside, and their union. The
+/// file's own owner is not another responsibility, and a commit that changes only
+/// that owner shows no other one. A pattern repeated by several commits is one
+/// reason to change, so a file only ever swept up by the same multi-module change
+/// has one responsibility, not one per module that change touched.
+fn change_patterns<'o>(
+    ownership: &'o Ownership<'_>,
+    path: &str,
+    touching: &[&HistoryCommit],
+) -> (BTreeSet<BTreeSet<&'o str>>, BTreeSet<&'o str>) {
+    let own = ownership.by_path.get(path).map(String::as_str);
+    let patterns = touching
+        .iter()
+        .map(|commit| {
+            let mut owners = ownership.owners(commit.files.iter());
+            owners.retain(|owner| Some(*owner) != own);
+            owners
+        })
+        .filter(|owners| !owners.is_empty())
+        .collect::<BTreeSet<_>>();
+    let owners = patterns.iter().flatten().copied().collect();
+    (patterns, owners)
+}
+
 pub(super) fn divergent_change(input: &Input) -> Vec<Observation> {
     if !input.history.available {
         return Vec::new();
@@ -414,28 +438,28 @@ pub(super) fn divergent_change(input: &Input) -> Vec<Observation> {
                 .commits
                 .iter()
                 .filter(|commit| commit.files.contains(path))
+                .copied()
                 .collect::<Vec<_>>();
             if touching.is_empty() {
                 return None;
             }
-            let responsibilities = ownership.owners(
-                touching
-                    .iter()
-                    .flat_map(|commit| commit.files.iter())
-                    .filter(|changed| *changed != path),
-            );
+            let (patterns, responsibilities) = change_patterns(&ownership, path, &touching);
             Some(observation(
                 format!("{path}::git-change-profile"),
                 location_at(path, source, 0),
                 [
                     ("changes", touching.len() as u64),
-                    ("responsibilities", responsibilities.len() as u64),
+                    (
+                        "responsibilities",
+                        responsibilities.len().min(patterns.len()) as u64,
+                    ),
                 ],
                 json!({
-                    "collector": "git_cochange_responsibilities_v2",
+                    "collector": "git_cochange_responsibilities_v3",
                     "history_limit": 200,
                     "commit_ids": touching.iter().map(|commit| &commit.id).collect::<Vec<_>>(),
                     "responsibilities": responsibilities,
+                    "cochange_patterns": patterns,
                 }),
             ))
         })
@@ -765,6 +789,54 @@ mod tests {
         assert_eq!(observations.len(), 1, "test files are not located on");
         assert_eq!(observations[0].measurements["changes"], 1);
         assert_eq!(observations[0].measurements["responsibilities"], 1);
+    }
+
+    #[test]
+    fn divergent_change_counts_distinct_cochange_patterns_without_the_own_module() {
+        let shotgun = [
+            "src/api/dto.rs",
+            "src/orders/o.rs",
+            "src/ship/l.rs",
+            "src/stock/s.rs",
+        ];
+        let input = input_with(
+            &[("src/api/dto.rs", ""), ("src/price/p.rs", "")],
+            vec![
+                commit("lots", "feat", &shotgun),
+                commit("expiry", "feat", &shotgun),
+                commit("hazmat", "feat", &shotgun),
+                commit("own", "feat", &["src/api/dto.rs", "src/api/query.rs"]),
+                commit("tax", "feat", &["src/price/p.rs", "src/tax/t.rs"]),
+                commit("fx", "feat", &["src/price/p.rs", "src/fx/f.rs"]),
+                commit("log", "feat", &["src/price/p.rs", "src/log/g.rs"]),
+                commit(
+                    "both",
+                    "feat",
+                    &["src/price/p.rs", "src/tax/t.rs", "src/fx/f.rs"],
+                ),
+            ],
+        );
+        let observations = divergent_change(&input);
+        let measured = |path: &str| {
+            let observation = observations
+                .iter()
+                .find(|observation| observation.location.path == path)
+                .expect("observed file");
+            (
+                observation.measurements["changes"],
+                observation.measurements["responsibilities"],
+            )
+        };
+        assert_eq!(
+            measured("src/api/dto.rs"),
+            (4, 1),
+            "one repeated shotgun change"
+        );
+        assert_eq!(
+            measured("src/price/p.rs"),
+            (4, 3),
+            "capped by distinct owners"
+        );
     }
 
     #[test]

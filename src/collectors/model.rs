@@ -215,41 +215,64 @@ fn header_before_body(node: Node<'_>, source: &str) -> String {
     source[node.start_byte()..end].trim().into()
 }
 
-fn class_bases(header: &str, language: &str, name: &str) -> Vec<String> {
+/// Names a class extends or implements. Generic arguments and type-parameter
+/// constraints are dropped first, so `class A<T extends X> extends Base<T>` yields
+/// `Base`, and Python keyword arguments such as `metaclass=` are not bases.
+pub(crate) fn class_bases(header: &str, language: &str, name: &str) -> Vec<String> {
     let tail = header
         .find(name)
         .map_or(header, |offset| &header[offset + name.len()..]);
+    let last_name = |base: &str| simple_names(base).last().cloned();
     if language == "python" {
+        let tail = without_brackets(tail, '[', ']');
         return tail
             .strip_prefix('(')
             .and_then(|value| value.split_once(')'))
             .map_or_else(Vec::new, |(bases, _)| {
                 bases
                     .split(',')
-                    .filter_map(|base| simple_names(base).last().cloned())
+                    .filter(|base| !base.contains('='))
+                    .filter_map(last_name)
                     .collect()
             });
     }
+    let tail = without_brackets(tail, '<', '>');
+    let words = simple_names(&tail);
     let mut bases = Vec::new();
     for marker in ["extends", "implements"] {
-        if let Some((_, remainder)) = tail.split_once(marker) {
-            let clause = remainder
-                .split(['{', '\n'])
-                .next()
-                .unwrap_or_default()
-                .split("implements")
-                .next()
-                .unwrap_or_default();
-            bases.extend(
-                clause
-                    .split(',')
-                    .filter_map(|base| simple_names(base).last().cloned()),
-            );
+        if !words.iter().any(|word| word == marker) {
+            continue;
         }
+        let clause = tail
+            .split(['{', '\n'])
+            .next()
+            .unwrap_or_default()
+            .split_once(marker)
+            .map_or("", |(_, clause)| clause)
+            .split("implements")
+            .next()
+            .unwrap_or_default();
+        bases.extend(clause.split(',').filter_map(last_name));
     }
     bases.sort();
     bases.dedup();
     bases
+}
+
+/// `text` with every `open`…`close` group removed, nesting included.
+fn without_brackets(text: &str, open: char, close: char) -> String {
+    let mut depth = 0_usize;
+    text.chars()
+        .filter(|character| {
+            if *character == open {
+                depth += 1;
+            } else if *character == close && depth > 0 {
+                depth -= 1;
+                return false;
+            }
+            depth == 0
+        })
+        .collect()
 }
 
 fn authored_slot_temporary(whole: &str, authored_type: &str) -> bool {
@@ -515,15 +538,18 @@ fn rust_allows_unused(attributes: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Private to the unused-code check: an inherited visibility, no `_` prefix (which
-/// rustc treats as intentionally unused), and no `dead_code` allowance.
+/// Private to the unused-code check: an inherited or restricted visibility such as
+/// `pub(crate)` (never exported, so rustc's `dead_code` lint covers it too), no `_`
+/// prefix (which rustc treats as intentionally unused), and no `dead_code` allowance.
 fn rust_private(
     visibility: &syn::Visibility,
     name: &syn::Ident,
     attributes: &[syn::Attribute],
 ) -> bool {
-    matches!(visibility, syn::Visibility::Inherited)
-        && !name.to_string().starts_with('_')
+    matches!(
+        visibility,
+        syn::Visibility::Inherited | syn::Visibility::Restricted(_)
+    ) && !name.to_string().starts_with('_')
         && !rust_allows_unused(attributes)
 }
 
@@ -1602,6 +1628,38 @@ mod tests {
     }
 
     #[test]
+    fn class_bases_skip_generic_arguments_constraints_and_keywords() {
+        let typescript = |header: &str, name: &str| class_bases(header, "typescript", name);
+        assert_eq!(
+            typescript("class Archive<T> extends Repository<T>", "Archive"),
+            ["Repository"]
+        );
+        assert_eq!(
+            typescript(
+                "export class Archive<T extends { id: string }> extends Base implements Port<T>, Audit",
+                "Archive",
+            ),
+            ["Audit", "Base", "Port"]
+        );
+        assert_eq!(
+            typescript(
+                "class Circle extends ShapeRenderer<Map<string, Circle>>",
+                "Circle"
+            ),
+            ["ShapeRenderer"]
+        );
+        assert!(typescript("class Plain<T extends Base>", "Plain").is_empty());
+        assert_eq!(
+            class_bases(
+                "class Store(Repository[T], Generic[T], metaclass=ABCMeta):",
+                "python",
+                "Store",
+            ),
+            ["Repository", "Generic"]
+        );
+    }
+
+    #[test]
     fn rust_source_model_keeps_struct_enum_trait_and_impl_contracts_distinct() {
         let source = concat!(
             "pub trait Port<T> { fn load(&self) -> T; }\n",
@@ -1918,6 +1976,9 @@ mod tests {
             "fn open() { fn exposed() {} }\n",
             "#[allow(dead_code)] impl Gated { fn method() { fn nested() {} } }\n",
             "impl Open { #[allow(dead_code)] fn method() { fn nested() {} } }\n",
+            "pub(crate) fn crate_only() {}\n",
+            "pub(super) fn parent_only() {}\n",
+            "pub fn exported() {}\n",
         );
         let model = source_model(
             &rule("rust.unused_code"),
@@ -1941,6 +2002,9 @@ mod tests {
             )
         };
         assert_eq!(flags("src/lib.rs::plain"), (true, false));
+        assert_eq!(flags("src/lib.rs::crate_only"), (true, false));
+        assert_eq!(flags("src/lib.rs::parent_only"), (true, false));
+        assert_eq!(flags("src/lib.rs::exported"), (false, false));
         assert_eq!(flags("src/lib.rs::_ignored"), (false, false));
         assert_eq!(flags("src/lib.rs::allowed"), (false, false));
         assert_eq!(flags("src/lib.rs::linted"), (true, false));

@@ -167,6 +167,174 @@ fn navigation_run(expression: &str, adapters: &[&str], open_call: bool) -> u64 {
     longest
 }
 
+/// A local bound to one whole navigation expression, such as `let zone = &a.b.c;`,
+/// `const zone = a.b.c` or `zone = a.b.c`; a Rust borrow is not a hop.
+fn navigation_binding() -> &'static Regex {
+    static BINDING: OnceLock<Regex> = OnceLock::new();
+    BINDING.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:(?:let|const|var)\s+(?:mut\s+)?)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*(?:&(?:mut\s+)?)?([^=&].*?)\s*;?\s*$",
+        )
+        .expect("valid built-in navigation binding expression")
+    })
+}
+
+/// The start line of the innermost function holding each line of `path`, or 0 at
+/// module level, so a temporary never carries a chain into another function.
+fn navigation_scopes(model: &SourceModel, path: &str, lines: usize) -> Vec<usize> {
+    let mut scopes = vec![0; lines + 1];
+    let mut functions = model
+        .functions
+        .iter()
+        .filter(|function| function.location.path == path)
+        .map(|function| (function.location.line, function.end_line))
+        .collect::<Vec<_>>();
+    functions.sort_unstable();
+    for (start, end) in functions {
+        for scope in scopes.iter_mut().take(end + 1).skip(start) {
+            *scope = start;
+        }
+    }
+    scopes
+}
+
+/// A temporary standing for a navigation expression: the function it belongs to,
+/// what it expands to, and the line and transitions of its binding.
+struct NavigationTemporary {
+    scope: usize,
+    expression: String,
+    line_index: usize,
+    transitions: u64,
+}
+
+/// A navigation expression read through a temporary: the expanded expression and the
+/// temporary's binding it continues.
+struct ThroughTemporary {
+    expression: String,
+    binding_line: usize,
+    binding_transitions: u64,
+}
+
+/// Navigation temporaries of one file, each expanded through earlier temporaries.
+#[derive(Default)]
+struct NavigationTemporaries {
+    bound: BTreeMap<String, NavigationTemporary>,
+}
+
+impl NavigationTemporaries {
+    /// `expression` with a root temporary of the same scope replaced by what it
+    /// stands for, so `zone.code` after `zone = a.b.c` reads `a.b.c.code`.
+    fn expand(&self, expression: &str, scope: usize) -> Option<ThroughTemporary> {
+        let root_end = expression.find(['.', '?'])?;
+        let bound = self.bound.get(&expression[..root_end])?;
+        (bound.scope == scope).then(|| ThroughTemporary {
+            expression: format!("{}{}", bound.expression, &expression[root_end..]),
+            binding_line: bound.line_index,
+            binding_transitions: bound.transitions,
+        })
+    }
+
+    /// Records a binding made on `line`; a name rebound to anything other than one
+    /// whole navigation expression stops standing for a chain.
+    fn record(&mut self, line: &str, line_index: usize, scope: usize, adapters: &[&str]) {
+        let Some(binding) = navigation_binding().captures(line) else {
+            return;
+        };
+        let name = binding[1].to_string();
+        let value = &binding[2];
+        let whole = navigation_expression()
+            .find(value)
+            .filter(|found| found.range() == (0..value.len()));
+        let Some(found) = whole else {
+            self.bound.remove(&name);
+            return;
+        };
+        let expression = self
+            .expand(found.as_str(), scope)
+            .map_or_else(|| found.as_str().into(), |through| through.expression);
+        let transitions = navigation_run(&expression, adapters, false);
+        self.bound.insert(
+            name,
+            NavigationTemporary {
+                scope,
+                expression,
+                line_index,
+                transitions,
+            },
+        );
+    }
+}
+
+fn navigation_observation(
+    path: &str,
+    line_index: usize,
+    column: usize,
+    transitions: u64,
+    expression: &str,
+    expanded: Option<&str>,
+) -> Observation {
+    let mut evidence = json!({
+        "collector": "source_navigation_chain_v3",
+        "expression": expression,
+    });
+    if let Some(expanded) = expanded {
+        evidence["through_temporaries"] = json!(expanded);
+    }
+    Observation {
+        symbol: format!("{path}::navigation@{}", line_index + 1),
+        location: Location {
+            path: path.into(),
+            line: line_index + 1,
+            column,
+        },
+        related_symbols: Vec::new(),
+        related_locations: Vec::new(),
+        measurements: BTreeMap::from([("transitions".into(), transitions)]),
+        evidence,
+    }
+}
+
+/// Navigation observations of one file. A binding whose temporary a later line
+/// continues at least as far is not observed again: that later line measures the
+/// same chain through it.
+fn file_navigation_chains(
+    path: &str,
+    code: &str,
+    scopes: &[usize],
+    adapters: &[&str],
+) -> Vec<Observation> {
+    let mut observations = Vec::new();
+    let mut continued = BTreeSet::new();
+    let mut temporaries = NavigationTemporaries::default();
+    for (line_index, line) in code.lines().enumerate() {
+        let scope = scopes[line_index + 1];
+        for candidate in navigation_expression().find_iter(line) {
+            let open_call = line[candidate.end()..].starts_with('(');
+            let through = temporaries.expand(candidate.as_str(), scope);
+            let measured = through
+                .as_ref()
+                .map_or(candidate.as_str(), |through| &through.expression);
+            let transitions = navigation_run(measured, adapters, open_call);
+            if let Some(through) = &through
+                && transitions >= through.binding_transitions
+            {
+                continued.insert(through.binding_line);
+            }
+            observations.push(navigation_observation(
+                path,
+                line_index,
+                line[..candidate.start()].chars().count() + 1,
+                transitions,
+                candidate.as_str(),
+                through.as_ref().map(|through| through.expression.as_str()),
+            ));
+        }
+        temporaries.record(line, line_index, scope, adapters);
+    }
+    observations.retain(|observation| !continued.contains(&(observation.location.line - 1)));
+    observations
+}
+
 pub(super) fn visit_navigation_chains(
     rule: &Rule,
     model: &SourceModel,
@@ -180,27 +348,10 @@ pub(super) fn visit_navigation_chains(
             .code_by_path
             .get(path)
             .ok_or_else(|| format!("missing authored code for {path}"))?;
-        for (line_index, line) in code.lines().enumerate() {
-            for candidate in navigation_expression().find_iter(line) {
-                let open_call = line[candidate.end()..].starts_with('(');
-                let transitions = navigation_run(candidate.as_str(), adapters, open_call);
-                emit(Observation {
-                    symbol: format!("{path}::navigation@{}", line_index + 1),
-                    location: Location {
-                        path: path.clone(),
-                        line: line_index + 1,
-                        column: line[..candidate.start()].chars().count() + 1,
-                    },
-                    related_symbols: Vec::new(),
-                    related_locations: Vec::new(),
-                    measurements: BTreeMap::from([("transitions".into(), transitions)]),
-                    evidence: json!({
-                        "collector": "source_navigation_chain_v2",
-                        "expression": candidate.as_str(),
-                    }),
-                });
-            }
-        }
+        let scopes = navigation_scopes(model, path, code.lines().count());
+        file_navigation_chains(path, code, &scopes, adapters)
+            .into_iter()
+            .for_each(&mut emit);
     }
     Ok(())
 }
@@ -1088,6 +1239,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(transitions, [2, 2, 3]);
+    }
+
+    #[test]
+    fn navigation_chains_follow_temporaries_within_one_function() {
+        let source = concat!(
+            "def ship(order):\n",
+            "    zone = order.customer.address\n",
+            "    return zone.region.code\n",
+            "\n",
+            "def other(zone):\n",
+            "    return zone.region.code\n",
+            "\n",
+            "def rebound(order):\n",
+            "    zone = order.customer.address\n",
+            "    zone = lookup(order)\n",
+            "    return zone.region.code\n",
+            "\n",
+            "def cut(order):\n",
+            "    zone = order.customer.address.region\n",
+            "    return zone.find(order.id).code\n",
+        );
+        let measured = navigation_lines("python", "sample.py", source);
+        assert_eq!(
+            measured,
+            [
+                (3, 4, Some(json!("order.customer.address.region.code"))),
+                (6, 2, None),
+                (9, 2, None),
+                (11, 2, None),
+                (
+                    15,
+                    3,
+                    Some(json!("order.customer.address.region.find(order.id).code"))
+                ),
+            ],
+            "a continued binding is measured once, at the line that continues it"
+        );
+    }
+
+    fn navigation_lines(
+        language: &str,
+        path: &str,
+        source: &str,
+    ) -> Vec<(usize, u64, Option<serde_json::Value>)> {
+        let rule = rule(&format!("{language}.navigation_chains"));
+        let input = input(&format!("{language}-v1"), &[(path, source)]);
+        let model = super::super::model::source_model(&rule, &input).unwrap();
+        let mut measured = Vec::new();
+        visit_navigation_chains(&rule, &model, &input, |observation| {
+            measured.push((
+                observation.location.line,
+                observation.measurements["transitions"],
+                observation.evidence.get("through_temporaries").cloned(),
+            ));
+        })
+        .unwrap();
+        measured
+    }
+
+    #[test]
+    fn rust_navigation_temporaries_see_through_borrows() {
+        let source = concat!(
+            "fn zone(order: &Order) -> u8 {\n",
+            "    let customer = order.customer.as_ref().unwrap();\n",
+            "    let address = &customer.address;\n",
+            "    let region = &mut address.region;\n",
+            "    region.tax_zone\n",
+            "}\n",
+        );
+        let measured = navigation_lines("rust", "src/lib.rs", source);
+        assert_eq!(
+            measured
+                .iter()
+                .map(|(line, transitions, _)| (*line, *transitions))
+                .collect::<Vec<_>>(),
+            [(5, 4)]
+        );
     }
 
     fn foreign_measurements(

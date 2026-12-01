@@ -2,6 +2,57 @@
 
 All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.PATCH`.
 
+## Unreleased
+
+- Make scan output easier to read. Policy evaluations in the Finding Log and
+  table output read as prose (`82% (41/50), tokens 120`, `minimum similarity
+  82%`) instead of raw JSON; the JSON report is unchanged. The Finding Log
+  states the reference-research requirement once in its header instead of
+  repeating it in every entry, while each JSON finding still carries it in
+  `diagnostic.review`.
+- In `--base` and `--staged` runs, the Finding Log lists only the review
+  findings the change introduced, names how many legacy blocking and review
+  findings it omitted, and the ratchet note adds `legacy_review: N`. Gating is
+  unchanged.
+- `smells doctor` counts the 0%-coverage CRAP estimates it hides in its summary
+  line, so its review count reconciles with `smells check`, and reports
+  `X/Y applicable smells matched (N not applicable)` when the language pack
+  cannot express some smells. The JSON report summary adds
+  `not_applicable_smell_patterns` and doctor JSON adds `not_applicable_smells`.
+- `smells doctor` warns when `smells-findings.log` or `smells-report.json` is
+  not gitignored and when no pre-commit hook or `.pre-commit-config.yaml` runs
+  smells.
+- Add `--no-prompt` to `check` and `doctor`, and `SMELLS_NO_PROMPT`, to skip the
+  coverage offer. Declining the offer is remembered per repository, so `check`
+  no longer asks again right after `doctor`.
+- Fix detector false positives and misses found by planted-smell corpora:
+  - Divergent Change no longer counts the file's own module as a
+    responsibility, and identical co-change sets from repeated commits are one
+    change pattern, so a file only swept up by the same multi-module change
+    is not divergent. Evidence lists `cochange_patterns`.
+  - Rust Dead Code (`rust.unused_code`) now measures `pub(crate)`,
+    `pub(super)` and `pub(in path)` items, which cannot be used outside the
+    crate.
+  - Python and TypeScript class bases drop generic arguments, type-parameter
+    constraints and Python keyword arguments such as `metaclass=`, and read
+    TypeScript `implements` clauses, so `class A<T> extends Base<T>` extends
+    `Base`.
+  - Parallel Inheritance matches TypeScript subclass roles when the base name
+    is neither a prefix nor a suffix, such as `ShapeRenderer` for `Shape`.
+  - Python Large Class (`python.class_fields`) no longer measures enumeration
+    subclasses, whose members are values, not fields.
+  - Lazy Class skips types declared in Rust test-only code, Python and
+    TypeScript exception classes, Python `Protocol` classes, and bases that at
+    least two scanned classes extend.
+  - Python and TypeScript Switch Statements (`repeated_dispatch`) count an
+    `if`/`elif` or `if`/`else if` ladder that compares one subject for
+    equality against literals as a dispatch site, with the same labels a
+    `match` or `switch` on that subject would have.
+  - Message Chains (`navigation_chains`) follow a local bound in the same
+    function to one whole dotted expression, so a chain split across
+    temporaries is measured end to end and reported once, at the line that
+    continues it. Evidence lists `through_temporaries`.
+
 ## 0.7.0 - 2026-11-23
 
 - Make the first run shorter. `smells check` scans the current directory when

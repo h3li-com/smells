@@ -1,3 +1,5 @@
+use crate::collectors::class_bases;
+
 use super::{
     BTreeSet, ClassFact, Facts, FunctionFact, Input, Location, Node, Registry, Report, RuleNeeds,
     SourceStats, Tree,
@@ -223,7 +225,8 @@ fn parameter_property_name(parameter: Node<'_>, source: &str) -> Option<String> 
 pub(super) struct ClassSummary<'a> {
     pub(super) symbol: &'a str,
     pub(super) location: &'a Location,
-    pub(super) fields: usize,
+    /// `None` for an enumeration, whose members are values rather than fields.
+    pub(super) fields: Option<usize>,
     pub(super) methods: usize,
     pub(super) method_lines: usize,
 }
@@ -238,10 +241,13 @@ pub(super) fn record_class_metrics(
         ("class_fields", summary.fields, "source-owned class fields"),
         (
             "class_methods",
-            summary.methods,
+            Some(summary.methods),
             "source-owned class methods",
         ),
     ] {
+        let Some(value) = value else {
+            continue;
+        };
         report.maximum(
             &input.policy,
             &format!("{}.{}", registry.language, suffix),
@@ -312,6 +318,7 @@ struct ActiveClass {
     method_lines: usize,
     operations: usize,
     enumeration: bool,
+    bases: Vec<String>,
     /// Python properties with a `@name.setter`, whose assignments run the setter.
     setters: BTreeSet<String>,
 }
@@ -720,6 +727,7 @@ fn start_class(
         method_lines: 0,
         operations: 0,
         enumeration: language == "python" && enumeration_class(node, source),
+        bases: class_header_bases(node, source, language),
         setters: if language == "python" {
             python_setter_properties(node, source)
         } else {
@@ -727,6 +735,18 @@ fn start_class(
         },
     });
     state.next_class_order += 1;
+}
+
+/// The simple names in the class header before its body.
+fn class_header_bases(node: Node<'_>, source: &str, language: &str) -> Vec<String> {
+    let end = node
+        .child_by_field_name("body")
+        .map_or(node.end_byte(), |body| body.start_byte());
+    class_bases(
+        &source[node.start_byte()..end],
+        language,
+        &node_name(node, source),
+    )
 }
 
 /// Whether a Python class derives from a standard-library enumeration base, such as
@@ -969,6 +989,7 @@ fn exit_node(node: Node<'_>, state: &mut ExtractionState) {
                 method_lines: class.method_lines,
                 operations: class.operations,
                 enumeration: class.enumeration,
+                bases: class.bases,
             },
         ));
     }

@@ -1480,6 +1480,7 @@ mod tests {
             is_enum: false,
             variants: BTreeSet::new(),
             functions: Vec::new(),
+            test: false,
         };
         let facts = Facts {
             variants: BTreeMap::new(),
@@ -1550,6 +1551,7 @@ mod tests {
                     fields: Vec::new(),
                     field_count: 0,
                     is_enum: false,
+                    test: false,
                     variants: BTreeSet::new(),
                     functions: Vec::new(),
                 },
@@ -1714,6 +1716,7 @@ mod tests {
             fields: Vec::new(),
             field_count: 0,
             is_enum: false,
+            test: false,
             variants: BTreeSet::new(),
             functions: Vec::new(),
         };
@@ -1980,6 +1983,7 @@ mod tests {
             fields: Vec::new(),
             field_count: 0,
             is_enum: false,
+            test: false,
             variants: BTreeSet::new(),
             functions: Vec::new(),
         };
@@ -2086,6 +2090,7 @@ mod tests {
                     fields: Vec::new(),
                     field_count: 0,
                     is_enum: false,
+                    test: false,
                     variants: BTreeSet::new(),
                     functions: Vec::new(),
                 },

@@ -565,15 +565,27 @@ const VARIANT_MARKERS: [&str; 2] = ["sync", "async"];
 const BASE_MARKERS: [&str; 3] = ["base", "sync", "async"];
 
 /// The child's role relative to its base: the words left after removing the base
-/// name (without `Base`/`Sync`/`Async`) as a prefix or suffix.
+/// name (without `Base`/`Sync`/`Async`) as a prefix or suffix, or otherwise after
+/// removing the base's words wherever they appear, so `CircleRenderer` under
+/// `ShapeRenderer` and `Circle` under `Shape` share the role `Circle`.
 fn hierarchy_role(child: &[String], base: &[String]) -> Option<Vec<String>> {
     if base.is_empty() {
         return None;
     }
     let role = child
         .strip_suffix(base)
-        .or_else(|| child.strip_prefix(base))?;
-    (!role.is_empty()).then(|| role.to_vec())
+        .or_else(|| child.strip_prefix(base))
+        .map_or_else(
+            || {
+                child
+                    .iter()
+                    .filter(|word| !base.contains(word))
+                    .cloned()
+                    .collect()
+            },
+            <[String]>::to_vec,
+        );
+    (!role.is_empty()).then_some(role)
 }
 
 struct Member<'a> {
@@ -2147,6 +2159,44 @@ impl Wake for LocalWaker { fn wake(self) {} }
         assert_eq!(
             observations[0].evidence["shared_roles"],
             json!(["type", "catch_clause", "class_name", "function_name"])
+        );
+    }
+
+    #[test]
+    fn parallel_roles_remove_base_words_that_are_not_an_affix() {
+        let child = |path: &str, name: &str, base: &str| {
+            let mut fact = class(path, name, name);
+            fact.bases = vec![base.into()];
+            fact
+        };
+        let shapes = ["Circle", "Square", "Triangle"];
+        let mut classes = vec![
+            class("src/shapes/shape.ts", "Shape", "Shape"),
+            class(
+                "src/render/shapeRenderer.ts",
+                "ShapeRenderer",
+                "ShapeRenderer",
+            ),
+        ];
+        classes.extend(shapes.map(|shape| child("src/shapes/all.ts", shape, "Shape")));
+        classes.extend(shapes.map(|shape| {
+            child(
+                "src/render/all.ts",
+                &format!("{shape}Renderer"),
+                "ShapeRenderer",
+            )
+        }));
+
+        let observations = parallel_inheritance(&SourceModel {
+            classes,
+            ..SourceModel::default()
+        });
+
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].measurements["parallel_pairs"], 3);
+        assert_eq!(
+            hierarchy_role(&identifier_words("Circle"), &identifier_words("Shape")),
+            Some(vec!["circle".to_string()])
         );
     }
 

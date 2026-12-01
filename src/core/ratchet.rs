@@ -17,6 +17,10 @@ pub(crate) struct RatchetSummary {
     pub candidate_blockers: usize,
     pub regressed_blockers: usize,
     pub legacy_within_envelope: usize,
+    /// Review findings whose rule, path and symbol already matched in the reference.
+    pub legacy_review: usize,
+    #[serde(skip)]
+    pub legacy_review_keys: BTreeSet<FindingKey>,
     pub burndown_delta: isize,
     pub reference_suppressions: usize,
     pub candidate_suppressions: usize,
@@ -60,7 +64,7 @@ type ReferenceEnvelope = BTreeMap<EnvelopeScope, Vec<f64>>;
 type CandidateGroups = BTreeMap<EnvelopeScope, Vec<(usize, f64)>>;
 /// Rule, path and symbol of a reference blocker, used only to decide which of
 /// several equal-burden candidates the envelope covers.
-type FindingKey = (String, String, String);
+pub(crate) type FindingKey = (String, String, String);
 
 fn finding_key(finding: &Finding) -> FindingKey {
     (
@@ -68,6 +72,39 @@ fn finding_key(finding: &Finding) -> FindingKey {
         finding.location.path.clone(),
         finding.symbol.clone(),
     )
+}
+
+fn is_review(finding: &Finding) -> bool {
+    matches!(finding.status.as_str(), "indicator" | "reported_by_role")
+}
+
+/// Keys of the candidate review findings that already matched in the reference, so a
+/// `--base` Finding Log can list only the review findings the change introduced.
+fn legacy_review_keys(reference: Option<&Report>, candidate: &Report) -> BTreeSet<FindingKey> {
+    let Some(reference) = reference else {
+        return BTreeSet::new();
+    };
+    let known: BTreeSet<_> = reference
+        .evidence
+        .findings
+        .iter()
+        .filter(|finding| is_review(finding))
+        .map(finding_key)
+        .collect();
+    candidate
+        .evidence
+        .findings
+        .iter()
+        .filter(|finding| is_review(finding))
+        .map(finding_key)
+        .filter(|key| known.contains(key))
+        .collect()
+}
+
+impl RatchetSummary {
+    pub(crate) fn is_legacy_review(&self, finding: &Finding) -> bool {
+        is_review(finding) && self.legacy_review_keys.contains(&finding_key(finding))
+    }
 }
 
 /// Extract a deterministic numeric burden for ordering findings within one rule.
@@ -288,6 +325,13 @@ pub(crate) fn apply_ratchet(
         }
     }
     let legacy_within_envelope = candidate_blockers.saturating_sub(regressed.len());
+    let legacy_review_keys = legacy_review_keys(reference_report, candidate_report);
+    let legacy_review = candidate_report
+        .evidence
+        .findings
+        .iter()
+        .filter(|finding| is_review(finding) && legacy_review_keys.contains(&finding_key(finding)))
+        .count();
 
     let new_suppressions = candidate_suppressions.saturating_sub(reference_suppressions);
     let policy_changed = context
@@ -303,6 +347,8 @@ pub(crate) fn apply_ratchet(
         candidate_blockers,
         regressed_blockers: regressed.len(),
         legacy_within_envelope,
+        legacy_review,
+        legacy_review_keys,
         burndown_delta: candidate_blockers.cast_signed() - reference_blockers.cast_signed(),
         reference_suppressions,
         candidate_suppressions,

@@ -7,6 +7,7 @@ mod source;
 mod structural;
 mod syntax;
 
+pub(crate) use model::class_bases;
 pub(crate) use syntax::{code_only, import_statements};
 
 use crate::{

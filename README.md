@@ -46,7 +46,7 @@ Next steps
   1. smells check
 ```
 
-`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`), prints your 0–100 health score and burndown, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP scores use real numbers.
+`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`, `.gitignore` for scan output, and a pre-commit hook), prints your 0–100 health score and burndown, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP scores use real numbers (skip with `--no-prompt`; a decline is remembered).
 
 ## 3. Gate your branch
 

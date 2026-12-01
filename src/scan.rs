@@ -44,6 +44,8 @@ pub(crate) struct TypeFacts {
     pub is_enum: bool,
     pub variants: BTreeSet<String>,
     pub functions: Vec<usize>,
+    /// Declared in a test module.
+    pub test: bool,
 }
 
 pub(crate) struct Function {

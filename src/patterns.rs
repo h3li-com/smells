@@ -324,8 +324,9 @@ fn lazy_class(
 ) {
     let id = "rust.lazy_class";
     // An enum's variants are its content: a closed value set is not an
-    // abstraction that fails to earn its keep.
-    if !policy.enabled(id) || ty.is_enum {
+    // abstraction that fails to earn its keep. A test-only type is a fixture or
+    // test double built for one test, not a production abstraction.
+    if !policy.enabled(id) || ty.is_enum || ty.test {
         return;
     }
     let fields = parameter(policy, id, "maximum_fields");

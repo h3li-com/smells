@@ -9,6 +9,7 @@
 
 use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::PathBuf,
     process::{Command, Output},
@@ -3977,6 +3978,12 @@ fn python_class_metrics_combine_declared_state_and_owned_methods() {
     def total(self):
         value = self.a + self.b
         return value
+
+
+class Tax(enum.Enum):
+    LOW = 1
+    MID = 2
+    HIGH = 3
 ";
     let mut policy = portable_policy("python");
     require_maximum(&mut policy, "python.class_fields", 2);
@@ -4014,6 +4021,12 @@ fn python_class_metrics_combine_declared_state_and_owned_methods() {
             finding["location"]
         );
     }
+    assert!(
+        data["findings"].as_array().unwrap().iter().all(
+            |finding| finding["symbol"] != "Tax" || finding["rule_id"] != "python.class_fields"
+        ),
+        "enumeration members are values, not fields"
+    );
     let result = smell_result(&data, "large-class");
     assert_eq!(result["state"], "blocking_match");
     assert_eq!(result["matched_findings"], 3);
@@ -4495,6 +4508,71 @@ function third(x: number, y: number, z: number) {
             true
         );
     }
+}
+
+fn lazy_class_symbols(language: &str, path: &str, source: &str) -> BTreeSet<String> {
+    let mut policy = portable_policy(language);
+    require(
+        &mut policy,
+        &format!("{language}.lazy_class"),
+        json!({"maximum_fields":0,"maximum_functions":0,"maximum_lines":0}),
+    );
+    let output = Workspace::new(path, source, &policy).check_path();
+    report(&output)["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| {
+            finding["rule_id"] == format!("{language}.lazy_class")
+                && finding["evaluation"]["matched"] == true
+        })
+        .map(|finding| finding["symbol"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn lazy_class_skips_exceptions_protocols_and_polymorphic_roots() {
+    let python = r"from typing import Protocol
+
+class NotFoundError(LookupError):
+    pass
+
+class Missing(NotFoundError):
+    pass
+
+class Clock(Protocol):
+    pass
+
+class Shape:
+    pass
+
+class Circle(Shape):
+    pass
+
+class Square(Shape):
+    pass
+
+class Tiny:
+    pass
+";
+    assert_eq!(
+        lazy_class_symbols("python", "lazy.py", python),
+        BTreeSet::from(["Circle".into(), "Square".into(), "Tiny".into()])
+    );
+    let typescript = r"class NotFoundError extends Error {}
+
+abstract class Shape<T> {}
+
+class Circle extends Shape<number> {}
+
+class Square<T extends object> extends Shape<T> {}
+
+class Tiny {}
+";
+    assert_eq!(
+        lazy_class_symbols("typescript", "lazy.ts", typescript),
+        BTreeSet::from(["Circle".into(), "Square".into(), "Tiny".into()])
+    );
 }
 
 #[test]

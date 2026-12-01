@@ -142,6 +142,7 @@ fn struct_declaration(
             is_enum: false,
             variants: BTreeSet::new(),
             functions: vec![],
+            test: module.test,
         },
     );
 }
@@ -200,6 +201,7 @@ fn enum_declaration(
                 .map(|variant| variant.ident.to_string())
                 .collect(),
             functions: vec![],
+            test: module.test,
         },
     );
 }
@@ -727,6 +729,7 @@ mod tests {
                     is_enum: false,
                     variants: std::collections::BTreeSet::new(),
                     functions: Vec::new(),
+                    test: false,
                 },
             );
             keys.push(key);

@@ -170,9 +170,9 @@ fn print_actionable_finding(report: &Report, index: usize, finding: &Finding) {
     println!(
         "  Observed versus threshold: {} = {}; matches when {} {}",
         finding.evaluation.metric,
-        finding.evaluation.observed,
+        super::human_value(&finding.evaluation.observed),
         finding.evaluation.match_condition,
-        finding.evaluation.threshold
+        super::human_value(&finding.evaluation.threshold)
     );
     println!("  Evidence: {}", finding.diagnostic.explanation);
     println!("  Signal: {}", finding.diagnostic.signal);
@@ -299,9 +299,9 @@ fn finding_log_entry(report: &Report, finding: &Finding, status: &'static str) -
         format!(
             "Policy evaluation: {} = {}; matches when {} {}",
             finding.evaluation.metric,
-            finding.evaluation.observed,
+            super::human_value(&finding.evaluation.observed),
             finding.evaluation.match_condition,
-            finding.evaluation.threshold
+            super::human_value(&finding.evaluation.threshold)
         ),
         format!("Why it matched: {}", finding.diagnostic.explanation),
         format!("Evidence: {}", finding.evidence),
@@ -310,7 +310,10 @@ fn finding_log_entry(report: &Report, finding: &Finding, status: &'static str) -
         format!("Remediation: {}", finding.diagnostic.remediation),
         format!("Contract: {}", finding.diagnostic.contract),
         format!("Reference URL: {}", finding.diagnostic.reference_url),
-        format!("Review guidance: {}", finding.diagnostic.review),
+        format!(
+            "Review guidance: {}",
+            super::guidance::review_steps(&finding.diagnostic.review)
+        ),
         format!("When to ignore [{}]", guidance.guidance_ref),
         format!("Provenance: {}", guidance.provenance),
         format!("Guidance source: {}", guidance.source_url),
@@ -372,6 +375,10 @@ fn finding_log_targets(report: &Report) -> Vec<FindingLogTarget<'_>> {
                     "ignored" => finding.status == "ignored_match",
                     "review" => {
                         matches!(finding.status.as_str(), "indicator" | "reported_by_role")
+                            && !report
+                                .ratchet
+                                .as_ref()
+                                .is_some_and(|ratchet| ratchet.is_legacy_review(finding))
                     }
                     _ => false,
                 })
@@ -403,9 +410,10 @@ pub(super) fn ratchet_summary_note(
         )
     };
     format!(
-        " | base: {} | legacy: {} | delta: {:+} | new_ignores: {}{}",
+        " | base: {} | legacy: {} | legacy_review: {} | delta: {:+} | new_ignores: {}{}",
         ratchet.reference_ref,
         ratchet.legacy_within_envelope,
+        ratchet.legacy_review,
         ratchet.burndown_delta,
         ratchet.new_suppressions,
         weakened
@@ -449,35 +457,43 @@ fn index_line(target: FindingLogTarget<'_>) -> String {
     }
 }
 
-fn write_finding_log_header(report: &Report, output: &mut impl Write) -> io::Result<()> {
-    writeln!(output, "Smells Finding Log")?;
-    let ratchet_note = ratchet_summary_note(report.ratchet.as_ref());
-    writeln!(
-        output,
-        "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
-        report.summary.verdict,
-        report.summary.matched_findings,
-        report.summary.blocking_findings,
-        report.summary.ignored_findings,
-        report.summary.review_signals,
-        report.summary.error_count,
-        ratchet_note
-    )?;
-    writeln!(
-        output,
-        "Read the Issue Index first, then jump to each exact detail line."
-    )?;
-    writeln!(output)?;
-    writeln!(output, "Issue Index")?;
-    Ok(())
+fn finding_log_header(report: &Report) -> Vec<String> {
+    let mut lines = vec![
+        "Smells Finding Log".to_owned(),
+        format!(
+            "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
+            report.summary.verdict,
+            report.summary.matched_findings,
+            report.summary.blocking_findings,
+            report.summary.ignored_findings,
+            report.summary.review_signals,
+            report.summary.error_count,
+            ratchet_summary_note(report.ratchet.as_ref())
+        ),
+    ];
+    if let Some(ratchet) = &report.ratchet {
+        lines.push(format!(
+            "Omitted {} legacy blocking and {} legacy review finding(s) already present at {}; run `smells check` without --base or --staged for the complete log.",
+            ratchet.legacy_within_envelope, ratchet.legacy_review, ratchet.reference_ref
+        ));
+    }
+    lines.extend([
+        "Read the Issue Index first, then jump to each exact detail line.".to_owned(),
+        super::guidance::FINDING_LOG_RESEARCH_GATE.to_owned(),
+        String::new(),
+        "Issue Index".to_owned(),
+    ]);
+    lines
 }
 
 fn write_finding_log_index(
     report: &Report,
     targets: &[FindingLogTarget<'_>],
+    header_lines: usize,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    let mut detail_line = targets.len() + 7;
+    // Detail entries start after the header, one index line per target, and a blank line.
+    let mut detail_line = header_lines + targets.len() + 2;
     for target in targets {
         let detail_line_count = log_entry(report, *target).detail.len();
         writeln!(
@@ -507,8 +523,11 @@ fn write_finding_log_details(
 
 pub(super) fn write_finding_log(report: &Report, mut output: impl Write) -> io::Result<()> {
     let targets = finding_log_targets(report);
-    write_finding_log_header(report, &mut output)?;
-    write_finding_log_index(report, &targets, &mut output)?;
+    let header = finding_log_header(report);
+    for line in &header {
+        writeln!(output, "{line}")?;
+    }
+    write_finding_log_index(report, &targets, header.len(), &mut output)?;
     write_finding_log_details(report, targets, &mut output)
 }
 
@@ -569,6 +588,8 @@ mod tests {
             candidate_blockers: 3,
             regressed_blockers: 0,
             legacy_within_envelope: 3,
+            legacy_review: 4,
+            legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -2,
             reference_suppressions: 1,
             candidate_suppressions: 1,
@@ -579,13 +600,13 @@ mod tests {
         };
         assert_eq!(
             ratchet_summary_note(Some(&summary)),
-            " | base: origin/main | legacy: 3 | delta: -2 | new_ignores: 0"
+            " | base: origin/main | legacy: 3 | legacy_review: 4 | delta: -2 | new_ignores: 0"
         );
         summary.policy_weakened_rules =
             vec!["rust.function_lines".into(), "rust.unused_code".into()];
         assert_eq!(
             ratchet_summary_note(Some(&summary)),
-            " | base: origin/main | legacy: 3 | delta: -2 | new_ignores: 0 | weakened_rules: rust.function_lines,rust.unused_code"
+            " | base: origin/main | legacy: 3 | legacy_review: 4 | delta: -2 | new_ignores: 0 | weakened_rules: rust.function_lines,rust.unused_code"
         );
     }
 

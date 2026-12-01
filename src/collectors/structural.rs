@@ -294,8 +294,120 @@ fn case_labels(dispatch: Node<'_>, source: &str, language: &str) -> Vec<String> 
     labels
 }
 
-/// Every `switch`/`match` with its labels, attributed once to its innermost enclosing
-/// function as `(line, column)` of that function's declaration.
+/// The conditions of an `if`/`elif` (TypeScript `if`/`else if`) ladder headed by
+/// `node`, in order. A TypeScript `if` that is itself an `else if` heads nothing.
+fn ladder_conditions<'tree>(node: Node<'tree>, language: &str) -> Vec<Node<'tree>> {
+    if node.kind() != "if_statement" {
+        return Vec::new();
+    }
+    if language == "python" {
+        let mut cursor = node.walk();
+        return std::iter::once(node.child_by_field_name("condition"))
+            .chain(
+                node.children_by_field_name("alternative", &mut cursor)
+                    .filter(|clause| clause.kind() == "elif_clause")
+                    .map(|clause| clause.child_by_field_name("condition")),
+            )
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    }
+    if node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "else_clause")
+    {
+        return Vec::new();
+    }
+    let mut conditions = Vec::new();
+    let mut statement = Some(node);
+    while let Some(current) = statement {
+        conditions.extend(current.child_by_field_name("condition"));
+        statement = current
+            .child_by_field_name("alternative")
+            .and_then(|clause| clause.named_child(0))
+            .filter(|next| next.kind() == "if_statement");
+    }
+    conditions
+}
+
+fn literal_node(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "string"
+            | "concatenated_string"
+            | "template_string"
+            | "integer"
+            | "float"
+            | "number"
+            | "true"
+            | "false"
+            | "none"
+            | "null"
+            | "undefined"
+    )
+}
+
+/// `(subject, label)` of an equality test such as `kind == "card"`,
+/// `"card" === kind` or `kind is None`; `None` for any other condition.
+fn unparenthesized(mut node: Node<'_>) -> Option<Node<'_>> {
+    while node.kind() == "parenthesized_expression" {
+        node = node.named_child(0)?;
+    }
+    Some(node)
+}
+
+/// Whether `condition` is one `==`, `===` or `is` comparison of two operands.
+fn equality_comparison(condition: Node<'_>, source: &str) -> bool {
+    let operator = match condition.kind() {
+        "comparison_operator" if condition.child_count() == 3 => condition.child(1),
+        "binary_expression" => condition.child_by_field_name("operator"),
+        _ => None,
+    };
+    operator.is_some_and(|operator| matches!(&source[operator.byte_range()], "==" | "===" | "is"))
+}
+
+fn equality_operands<'tree>(
+    condition: Node<'tree>,
+    source: &str,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let condition = unparenthesized(condition)?;
+    if !equality_comparison(condition, source) {
+        return None;
+    }
+    let (left, right) = (condition.named_child(0)?, condition.named_child(1)?);
+    Some(if literal_node(left) {
+        (right, left)
+    } else {
+        (left, right)
+    })
+}
+
+/// The compared values of an `if`/`elif` ladder whose every condition tests the same
+/// subject for equality, sorted like case labels. A lone `if` is not a dispatch, and
+/// a ladder with any other condition yields nothing.
+fn ladder_labels(node: Node<'_>, source: &str, language: &str) -> Vec<String> {
+    let conditions = ladder_conditions(node, language);
+    if conditions.len() < 2 {
+        return Vec::new();
+    }
+    let mut subject = None;
+    let mut labels = Vec::new();
+    for condition in conditions {
+        let Some((tested, label)) = equality_operands(condition, source) else {
+            return Vec::new();
+        };
+        let tested = compact_label(tested, source);
+        if *subject.get_or_insert_with(|| tested.clone()) != tested {
+            return Vec::new();
+        }
+        labels.push(compact_label(label, source));
+    }
+    labels.sort();
+    labels
+}
+
+/// Every `switch`/`match` and equality `if` ladder with its labels, attributed once
+/// to its innermost enclosing function as `(line, column)` of that function's
+/// declaration.
 fn dispatch_sites(
     node: Node<'_>,
     source: &str,
@@ -309,8 +421,12 @@ fn dispatch_sites(
     } else {
         owner
     };
-    if let Some(owner) = owner.filter(|_| dispatch_node(node.kind(), language)) {
-        let labels = case_labels(node, source, language);
+    if let Some(owner) = owner {
+        let labels = if dispatch_node(node.kind(), language) {
+            case_labels(node, source, language)
+        } else {
+            ladder_labels(node, source, language)
+        };
         if !labels.is_empty() {
             sites.push((owner, labels));
         }
@@ -350,9 +466,9 @@ fn dispatch_observation(labels: &[String], functions: &[&FunctionFact]) -> Optio
             ("arms_per_site", labels.len() as u64),
         ],
         json!({
-            "collector": "authored_repeated_case_labels_v2",
+            "collector": "authored_repeated_case_labels_v3",
             "case_labels": labels,
-            "scope": "one site per innermost function holding a switch/match with the same sorted authored case labels",
+            "scope": "one site per innermost function holding a switch/match or equality if ladder with the same sorted authored labels",
         }),
     );
     for related in functions.iter().skip(1) {
@@ -879,6 +995,33 @@ mod tests {
         dispatch_sites(tree.root_node(), source, "python", None, &mut sites);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].1, ["\"a\"|\"b\"", "1"]);
+    }
+
+    fn sites_of(language: &str, path: &str, source: &str) -> Vec<Vec<String>> {
+        let tree = model::parse_portable_tree(language, path, source).expect("parses");
+        let mut sites = Vec::new();
+        dispatch_sites(tree.root_node(), source, language, None, &mut sites);
+        sites.into_iter().map(|(_, labels)| labels).collect()
+    }
+
+    #[test]
+    fn python_equality_ladders_are_dispatch_sites() {
+        let source = "def quote(carrier, x):\n    if carrier == \"ups\":\n        pass\n    elif \"dhl\" == carrier:\n        pass\n    elif (carrier == \"fedex\"):\n        pass\n    else:\n        pass\n    if x == 1:\n        pass\n    if x == 1:\n        pass\n    elif carrier == 2:\n        pass\n    if x is None:\n        pass\n    elif x > 3:\n        pass\n    if x is None:\n        pass\n    elif x is not True:\n        pass\n";
+        assert_eq!(
+            sites_of("python", "a.py", source),
+            [["\"dhl\"", "\"fedex\"", "\"ups\""]],
+            "lone ifs, mixed subjects and non-equality tests are not dispatch"
+        );
+    }
+
+    #[test]
+    fn typescript_else_if_ladders_count_once_and_share_switch_labels() {
+        let source = "function fee(m: M) {\n  if (m.kind === 'card') { return 1; } else if (m.kind === 'paypal') { return 2; } else if ('cash' == m.kind) { return 3; } else { return 0; }\n}\nfunction days(m: M) {\n  switch (m.kind) { case 'card': return 1; case 'paypal': return 2; case 'cash': return 3; }\n}\nfunction other(m: M) {\n  if (m.kind === 'card') { return 1; } else if (m.size !== 2) { return 2; }\n}\n";
+        let labels = ["'card'", "'cash'", "'paypal'"].map(String::from).to_vec();
+        assert_eq!(
+            sites_of("typescript", "a.ts", source),
+            [labels.clone(), labels]
+        );
     }
 
     #[test]

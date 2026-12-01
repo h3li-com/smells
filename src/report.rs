@@ -232,6 +232,56 @@ fn normalized_measurement_evidence(
         .expect("measurement evidence is already valid JSON")
 }
 
+/// Renders an observed value or threshold for a sentence a person reads: a ratio as its
+/// decimal, a token overlap as a percentage, and named parameters as `name value` pairs.
+pub(crate) fn human_value(value: &Value) -> String {
+    let Some(object) = value.as_object() else {
+        return value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+    };
+    let number = |key: &str| object.get(key).and_then(Value::as_f64);
+    if let (Some(numerator), Some(denominator), 2) =
+        (number("numerator"), number("denominator"), object.len())
+        && denominator != 0.0
+    {
+        return decimal(numerator / denominator);
+    }
+    let mut parts = Vec::new();
+    let mut skipped: &[&str] = &[];
+    if let (Some(intersection), Some(union)) = (number("intersection"), number("union"))
+        && union != 0.0
+    {
+        parts.push(format!(
+            "{}% ({intersection}/{union})",
+            decimal(intersection * 100.0 / union)
+        ));
+        skipped = &["intersection", "union"];
+    }
+    parts.extend(
+        object
+            .iter()
+            .filter(|(key, _)| !skipped.contains(&key.as_str()))
+            .map(|(key, value)| human_parameter(key, value)),
+    );
+    parts.join(", ")
+}
+
+fn human_parameter(key: &str, value: &Value) -> String {
+    if let (Some(name), Some(points)) = (key.strip_suffix("_basis_points"), value.as_f64()) {
+        return format!("{} {}%", name.replace('_', " "), decimal(points / 100.0));
+    }
+    if let Some(name) = key.strip_suffix("_percent") {
+        return format!("{} {}%", name.replace('_', " "), human_value(value));
+    }
+    format!("{} {}", key.replace('_', " "), human_value(value))
+}
+
+fn decimal(value: f64) -> String {
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 impl std::ops::Deref for Report {
     type Target = ReportEvidence;
 
@@ -697,7 +747,10 @@ impl Report {
         };
         let mut explanation = format!(
             "Observed {} = {}; this satisfies the configured match condition {} {}.",
-            metric, evaluation.observed, comparison, evaluation.threshold
+            metric,
+            human_value(&evaluation.observed),
+            comparison,
+            human_value(&evaluation.threshold)
         );
         if let Some(advisory) = advisory {
             explanation = format!("{explanation} {advisory}");
@@ -980,6 +1033,11 @@ impl Report {
                 .smell_results
                 .iter()
                 .filter(|result| result.state == SmellState::Error)
+                .count(),
+            not_applicable_smell_patterns: self
+                .smell_results
+                .iter()
+                .filter(|result| result.state == SmellState::NotApplicable)
                 .count(),
             matched_smell_ids,
             total_measurements: self.measurements.len(),
@@ -1350,13 +1408,36 @@ pub(crate) fn ratchet_summary_note(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FindingRelations, Location, Report, SmellState, ignored_status, implementation_summary,
+        FindingRelations, Location, Report, SmellState, human_value, ignored_status,
+        implementation_summary,
         model::{CoverageStatus, RuleStatusIds, SmellResult, SmellStateInputs},
         normalized_measurement_evidence, ratchet_guardrail_blocked, report_limitations,
         report_verdict, smell_state, sole_implementation_is_repository, write_finding_log,
     };
     use crate::core::model::{History, Implementation};
     use serde_json::json;
+
+    #[test]
+    fn human_values_read_as_prose_rather_than_json() {
+        assert_eq!(human_value(&json!(42)), "42");
+        assert_eq!(human_value(&json!("match")), "match");
+        assert_eq!(
+            human_value(&json!({"numerator": 1, "denominator": 3})),
+            "0.33"
+        );
+        assert_eq!(
+            human_value(&json!({"intersection": 41, "union": 50, "tokens": 120})),
+            "82% (41/50), tokens 120"
+        );
+        assert_eq!(
+            human_value(&json!({"minimum_similarity_basis_points": 8200, "minimum_tokens": 20})),
+            "minimum similarity 82%, minimum tokens 20"
+        );
+        assert_eq!(
+            human_value(&json!({"maximum_use_percent": 25})),
+            "maximum use 25%"
+        );
+    }
 
     #[test]
     fn typed_result_states_match_the_report_schema_spellings() {
@@ -1404,6 +1485,8 @@ mod tests {
             candidate_blockers: 0,
             regressed_blockers: 0,
             legacy_within_envelope: 0,
+            legacy_review: 0,
+            legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -1,
             reference_suppressions: 0,
             candidate_suppressions: 1,

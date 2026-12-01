@@ -14,7 +14,7 @@ use crate::{
     coverage, doctor, metrics, policy, report,
 };
 
-const USAGE: &str = "smells --version\nsmells check [--path DIR | --staged] [--policy FILE] [--base REF] [--evidence FILE] [--coverage LCOV] [--format table|json] [--report FILE] [--log FILE] [policy group selectors]\nsmells policy show [--policy FILE] [--format table|json] [policy group selectors]\nsmells contracts validate [--policy FILE]\nsmells doctor [--policy FILE] [--path DIR] [--coverage LCOV] [--base REF] [--format table|json]\nsmells rules [--rule-pack rust-v1|python-v1|typescript-v1]\n\ncheck scans --path . unless --path or --staged is given.\n--policy defaults to quality-policy.json in the --path directory (or the current directory).\n--log defaults to smells-findings.log unless --format is given; --format table prints every finding instead.\n--coverage reads LCOV line coverage for exact CRAP scores. Without it, doctor and check (on --path without --base) find lcov.info, coverage/lcov.info or target/llvm-cov/lcov.info, and at a terminal offer to run the project's coverage tool.\n\npolicy group selectors: --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME";
+const USAGE: &str = "smells --version\nsmells check [--path DIR | --staged] [--policy FILE] [--base REF] [--evidence FILE] [--coverage LCOV] [--no-prompt] [--format table|json] [--report FILE] [--log FILE] [policy group selectors]\nsmells policy show [--policy FILE] [--format table|json] [policy group selectors]\nsmells contracts validate [--policy FILE]\nsmells doctor [--policy FILE] [--path DIR] [--coverage LCOV] [--no-prompt] [--base REF] [--format table|json]\nsmells rules [--rule-pack rust-v1|python-v1|typescript-v1]\n\ncheck scans --path . unless --path or --staged is given.\n--policy defaults to quality-policy.json in the --path directory (or the current directory).\n--log defaults to smells-findings.log unless --format is given; --format table prints every finding instead.\n--coverage reads LCOV line coverage for exact CRAP scores. Without it, doctor and check (on --path without --base) find lcov.info, coverage/lcov.info or target/llvm-cov/lcov.info, and at a terminal offer to run the project's coverage tool. --no-prompt or SMELLS_NO_PROMPT=1 skips the offer, and declining it is remembered for the Git repository.\n\npolicy group selectors: --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME";
 
 enum Command {
     Help,
@@ -73,6 +73,7 @@ struct DoctorOptions {
     coverage_path: Option<PathBuf>,
     base_ref: Option<String>,
     format: Option<String>,
+    no_prompt: bool,
 }
 
 struct CheckOptions {
@@ -84,6 +85,7 @@ struct CheckOptions {
     report_path: Option<PathBuf>,
     log_path: Option<PathBuf>,
     format: Option<String>,
+    no_prompt: bool,
     selection: policy::SelectionOptions,
 }
 
@@ -104,6 +106,7 @@ struct PendingOptions {
     log_path: Option<PathBuf>,
     format: Option<String>,
     staged: bool,
+    no_prompt: bool,
     selection: policy::SelectionOptions,
 }
 
@@ -195,11 +198,7 @@ fn consume_operation_option(
     options: &mut PendingOptions,
 ) -> Result<(), String> {
     let flag = &args[*index];
-    if flag == "--staged" {
-        if contracts || options.staged {
-            return Err(format!("unknown, repeated or invalid option: {flag}"));
-        }
-        options.staged = true;
+    if set_switch(flag, contracts, options)? {
         *index += 1;
         return Ok(());
     }
@@ -212,6 +211,20 @@ fn consume_operation_option(
     set_option(flag, value, contracts, options)?;
     *index += 2;
     Ok(())
+}
+
+/// Sets a flag that takes no value, such as `--staged`, and reports whether `flag` was one.
+fn set_switch(flag: &str, contracts: bool, options: &mut PendingOptions) -> Result<bool, String> {
+    let switch = match flag {
+        "--staged" => &mut options.staged,
+        "--no-prompt" => &mut options.no_prompt,
+        _ => return Ok(false),
+    };
+    if contracts || *switch {
+        return Err(format!("unknown, repeated or invalid option: {flag}"));
+    }
+    *switch = true;
+    Ok(true)
 }
 
 const DEFAULT_POLICY: &str = "quality-policy.json";
@@ -274,6 +287,7 @@ fn finish_operation(options: PendingOptions, contracts: bool) -> Result<Command,
         report_path: options.report_path,
         log_path,
         format: options.format,
+        no_prompt: options.no_prompt,
         selection: options.selection,
     }))
 }
@@ -441,6 +455,7 @@ struct PendingDoctorOptions {
     coverage_path: Option<PathBuf>,
     base_ref: Option<String>,
     format: Option<String>,
+    no_prompt: bool,
 }
 
 fn set_doctor_option(
@@ -460,11 +475,21 @@ fn set_doctor_option(
 
 fn doctor_command(args: &[String]) -> Result<Command, String> {
     let mut pending = PendingDoctorOptions::default();
-    for pair in args[1..].chunks(2) {
-        let [flag, value] = pair else {
-            return Err(format!("missing value for {}", pair[0]));
-        };
+    let mut rest = &args[1..];
+    while let Some((flag, after)) = rest.split_first() {
+        if flag == "--no-prompt" {
+            if pending.no_prompt {
+                return Err(format!("unknown, repeated or invalid option: {flag}"));
+            }
+            pending.no_prompt = true;
+            rest = after;
+            continue;
+        }
+        let (value, after) = after
+            .split_first()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
         set_doctor_option(flag, value, &mut pending)?;
+        rest = after;
     }
     Ok(Command::Doctor(DoctorOptions {
         source: pending.source.unwrap_or_else(|| PathBuf::from(".")),
@@ -472,6 +497,7 @@ fn doctor_command(args: &[String]) -> Result<Command, String> {
         coverage_path: pending.coverage_path,
         base_ref: pending.base_ref,
         format: pending.format,
+        no_prompt: pending.no_prompt,
     }))
 }
 
@@ -494,7 +520,7 @@ fn color_enabled(is_tty: bool, no_color: bool, force: Option<&str>) -> bool {
 }
 
 fn run_doctor(options: &DoctorOptions) -> Result<u8, String> {
-    let coverage = Terminal::detect(options.format.as_deref()).coverage(
+    let coverage = Terminal::detect(options.format.as_deref(), options.no_prompt).coverage(
         options.coverage_path.as_deref(),
         &options.source,
         |root| {
@@ -736,7 +762,7 @@ fn check_coverage(options: &CheckOptions) -> Option<PathBuf> {
         );
         return Some(found);
     }
-    Terminal::detect(options.format.as_deref()).offer(source, |root| {
+    Terminal::detect(options.format.as_deref(), options.no_prompt).offer(source, |root| {
         let language = doctor::policy_language(root, Some(&options.policy_path));
         coverage_tool::plan(root, language.as_deref())
     })

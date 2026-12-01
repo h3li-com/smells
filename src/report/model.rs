@@ -215,6 +215,8 @@ pub(crate) struct ReportSummary {
     pub blocking_smell_patterns: usize,
     pub review_smell_patterns: usize,
     pub error_smell_patterns: usize,
+    /// Smells the language pack cannot express, such as inheritance smells in Rust.
+    pub not_applicable_smell_patterns: usize,
     pub matched_smell_ids: Vec<String>,
     pub total_measurements: usize,
     pub total_findings: usize,

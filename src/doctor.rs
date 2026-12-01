@@ -114,6 +114,8 @@ pub(crate) struct Diagnostics {
     pub review_signals: usize,
     pub matched_smells: usize,
     pub total_smells: usize,
+    /// Smells the language pack cannot express, such as inheritance smells in Rust.
+    pub not_applicable_smells: usize,
     /// Non-blocking CRAP findings left out because they assume 0% coverage.
     pub estimated_crap_hidden: usize,
     pub smells: Vec<SmellDiagnostic>,
@@ -567,6 +569,101 @@ fn append_governance_checks(root: &Path, policy_file: &Path, checks: &mut Vec<Ch
             ),
         ),
     });
+    if let Some(ignored) = ignored_artifacts(root) {
+        checks.push(artifacts_check(&ignored));
+    }
+    if let Some(hooks) = pre_commit_hooks(root, repository) {
+        checks.push(pre_commit_check(&hooks));
+    }
+}
+
+/// Files `smells check` writes into the scanned folder, which belong in `.gitignore`.
+const GENERATED_ARTIFACTS: [&str; 2] = ["smells-findings.log", "smells-report.json"];
+
+/// The generated artifacts Git ignores under `root`, or `None` outside a repository.
+fn ignored_artifacts(root: &Path) -> Option<Vec<String>> {
+    let output = Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "check-ignore", "--"])
+        .args(GENERATED_ARTIFACTS)
+        .output()
+        .ok()?;
+    // 0 means some paths are ignored, 1 means none are; anything else is not a repository.
+    matches!(output.status.code(), Some(0 | 1)).then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+pub(crate) fn artifacts_check(ignored: &[String]) -> Check {
+    let missing = GENERATED_ARTIFACTS
+        .iter()
+        .filter(|artifact| !ignored.iter().any(|path| path == *artifact))
+        .copied()
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        check(
+            "gitignore",
+            Status::Ok,
+            "generated smells artifacts are ignored",
+        )
+    } else {
+        check(
+            "gitignore",
+            Status::Warn,
+            format!(
+                "{} not ignored; add {} to .gitignore so scan output is never committed",
+                missing.join(" and "),
+                if missing.len() == 1 { "it" } else { "them" }
+            ),
+        )
+    }
+}
+
+/// The pre-commit hook Git runs and the pre-commit.com configuration, as
+/// `(path, text)` for each that exists, or `None` outside a repository.
+fn pre_commit_hooks(root: &Path, repository: &Path) -> Option<Vec<(String, String)>> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks/pre-commit",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let hook = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let hook = fs::canonicalize(&hook).unwrap_or(hook);
+    let read = |path: PathBuf| {
+        let text = fs::read_to_string(&path).ok()?;
+        let shown = path.strip_prefix(repository).unwrap_or(&path).display();
+        Some((shown.to_string(), text))
+    };
+    let mut hooks: Vec<_> = [hook, repository.join(".pre-commit-config.yaml")]
+        .into_iter()
+        .filter_map(read)
+        .collect();
+    // A hook that runs `make` delegates to the repository's Makefile.
+    if hooks.iter().any(|(_, text)| text.contains("make ")) {
+        hooks.extend(read(repository.join("Makefile")));
+    }
+    Some(hooks)
+}
+
+pub(crate) fn pre_commit_check(hooks: &[(String, String)]) -> Check {
+    match hooks.iter().find(|(_, text)| text.contains("smells")) {
+        Some((path, _)) => check("pre_commit_hook", Status::Ok, format!("{path} runs smells")),
+        None => check(
+            "pre_commit_hook",
+            Status::Warn,
+            "no pre-commit hook runs smells; add `smells check --staged --base HEAD` \
+             (see the smells README pre-commit section)",
+        ),
+    }
 }
 
 /// The folders from `root` up to the Git repository root that holds it, nearest first,
@@ -696,7 +793,7 @@ fn coverage_check(file: Option<&str>, captured: &CapturedInput, hidden: usize) -
             "coverage",
             Status::Warn,
             format!(
-                "no LCOV coverage found; hid {hidden} non-blocking CRAP estimate(s) that assume 0% coverage. Run `{}` (doctor and check offer to run it at a terminal) or pass --coverage FILE",
+                "no LCOV coverage found; hid {hidden} non-blocking CRAP estimate(s) that assume 0% coverage. Run `{}` (doctor and check offer to run it at a terminal unless you pass --no-prompt or declined before) or pass --coverage FILE",
                 coverage_hint(&captured.registry.language)
             ),
         ),
@@ -945,6 +1042,7 @@ pub(crate) fn diagnostics_from_report(report: &Report, view: CrapView) -> Diagno
         // Count the rows the smell table shows, so a hidden CRAP estimate is not counted.
         matched_smells: smells.len(),
         total_smells: report.summary.total_smell_patterns,
+        not_applicable_smells: report.summary.not_applicable_smell_patterns,
         estimated_crap_hidden,
         smells,
         hotspots,
@@ -1224,6 +1322,7 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
             "review_signals": diagnostics.review_signals,
             "matched_smells": diagnostics.matched_smells,
             "total_smells": diagnostics.total_smells,
+            "not_applicable_smells": diagnostics.not_applicable_smells,
             "estimated_crap_hidden": diagnostics.estimated_crap_hidden,
             "smells": diagnostics
                 .smells
@@ -1405,7 +1504,7 @@ fn append_diagnostics_table(output: &mut String, diagnostics: &Diagnostics, pale
     let score_label = format!("{}/100", diagnostics.score);
     let _ = write!(
         output,
-        "\n{}\n  {}  {}  {}\n  {} files · {} blocking · {} ignored · {} review warnings · {}/{} smells matched\n",
+        "\n{}\n  {}  {}  {}\n  {} files · {} blocking · {} ignored · {} review warnings{} · {}\n",
         palette.paint("1", "Codebase Health"),
         health_bar(diagnostics.score, palette),
         palette.paint(&format!("1;{color}"), &score_label),
@@ -1428,11 +1527,35 @@ fn append_diagnostics_table(output: &mut String, diagnostics: &Diagnostics, pale
             },
             &diagnostics.review_signals.to_string(),
         ),
-        diagnostics.matched_smells,
-        diagnostics.total_smells,
+        hidden_estimates_note(diagnostics.estimated_crap_hidden),
+        smells_matched(diagnostics),
     );
     append_smells_section(output, &diagnostics.smells, palette);
     append_hotspots_section(output, &diagnostics.hotspots, palette);
+}
+
+/// Names the CRAP estimates the table hides, so the review count reconciles with
+/// `smells check`, which reports them.
+fn hidden_estimates_note(hidden: usize) -> String {
+    if hidden == 0 {
+        return String::new();
+    }
+    format!(" (+{hidden} hidden 0%-coverage CRAP estimates)")
+}
+
+fn smells_matched(diagnostics: &Diagnostics) -> String {
+    let not_applicable = diagnostics.not_applicable_smells;
+    if not_applicable == 0 {
+        return format!(
+            "{}/{} smells matched",
+            diagnostics.matched_smells, diagnostics.total_smells
+        );
+    }
+    format!(
+        "{}/{} applicable smells matched ({not_applicable} not applicable)",
+        diagnostics.matched_smells,
+        diagnostics.total_smells.saturating_sub(not_applicable)
+    )
 }
 
 fn append_smells_section(output: &mut String, smells: &[SmellDiagnostic], palette: Palette) {
@@ -1712,6 +1835,61 @@ mod tests {
     }
 
     #[test]
+    fn summary_counts_name_hidden_estimates_and_inapplicable_smells() {
+        assert_eq!(hidden_estimates_note(0), "");
+        assert_eq!(
+            hidden_estimates_note(3),
+            " (+3 hidden 0%-coverage CRAP estimates)"
+        );
+        let mut diagnostics = Diagnostics {
+            score: 90,
+            grade: "Great",
+            scanned_files: 1,
+            blocking_findings: 0,
+            ignored_findings: 0,
+            review_signals: 0,
+            matched_smells: 21,
+            total_smells: 23,
+            not_applicable_smells: 0,
+            estimated_crap_hidden: 0,
+            smells: Vec::new(),
+            hotspots: Vec::new(),
+        };
+        assert_eq!(smells_matched(&diagnostics), "21/23 smells matched");
+        diagnostics.not_applicable_smells = 2;
+        assert_eq!(
+            smells_matched(&diagnostics),
+            "21/21 applicable smells matched (2 not applicable)"
+        );
+    }
+
+    #[test]
+    fn workflow_checks_warn_about_unignored_artifacts_and_missing_hooks() {
+        let ignored = ["smells-findings.log".to_owned()];
+        assert_eq!(
+            artifacts_check(&ignored),
+            check(
+                "gitignore",
+                Status::Warn,
+                "smells-report.json not ignored; add it to .gitignore so scan output is never committed"
+            )
+        );
+        let all = GENERATED_ARTIFACTS.map(str::to_owned);
+        assert_eq!(artifacts_check(&all).status, Status::Ok);
+        let hook = |text: &str| vec![(".git/hooks/pre-commit".to_owned(), text.to_owned())];
+        assert_eq!(
+            pre_commit_check(&hook("exec smells check --staged\n")),
+            check(
+                "pre_commit_hook",
+                Status::Ok,
+                ".git/hooks/pre-commit runs smells"
+            )
+        );
+        assert_eq!(pre_commit_check(&hook("cargo fmt\n")).status, Status::Warn);
+        assert_eq!(pre_commit_check(&[]).status, Status::Warn);
+    }
+
+    #[test]
     fn owner_patterns_follow_gitignore_anchoring_and_globs() {
         let cases = [
             ("*", "any/path.rs", true),
@@ -1868,6 +2046,7 @@ mod tests {
                 review_signals: 4,
                 matched_smells: 2,
                 total_smells: 23,
+                not_applicable_smells: 0,
                 estimated_crap_hidden: 0,
                 smells: vec![
                     SmellDiagnostic {
@@ -1939,6 +2118,7 @@ mod tests {
                 review_signals: 0,
                 matched_smells: 0,
                 total_smells: 23,
+                not_applicable_smells: 0,
                 estimated_crap_hidden: 0,
                 smells: Vec::new(),
                 hotspots: Vec::new(),
@@ -1970,6 +2150,7 @@ mod tests {
             review_signals: 12,
             matched_smells: 4,
             total_smells: 23,
+            not_applicable_smells: 0,
             estimated_crap_hidden: 0,
             smells: vec![
                 SmellDiagnostic {
@@ -2012,6 +2193,7 @@ mod tests {
             review_signals: 7,
             matched_smells: 2,
             total_smells: 23,
+            not_applicable_smells: 0,
             estimated_crap_hidden: 0,
             smells: vec![
                 SmellDiagnostic {
@@ -2284,8 +2466,34 @@ mod tests {
                 "AGENTS.md present",
                 "CLAUDE.md not present",
                 "CODEOWNERS assigns backend/quality-policy.json to @team",
+                "smells-findings.log and smells-report.json not ignored; add them to .gitignore so scan output is never committed",
+                "no pre-commit hook runs smells; add `smells check --staged --base HEAD` (see the smells README pre-commit section)",
             ]
         );
+        fs::write(
+            repository.join(".gitignore"),
+            "smells-findings.log\nsmells-report.json\n",
+        )
+        .unwrap();
+        fs::write(
+            repository.join(".pre-commit-config.yaml"),
+            "entry: smells check --staged --base HEAD\n",
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        append_governance_checks(&backend, &backend.join("quality-policy.json"), &mut checks);
+        assert!(checks[3..].iter().all(|check| check.status == Status::Ok));
+        assert_eq!(checks[4].detail, ".pre-commit-config.yaml runs smells");
+        fs::remove_file(repository.join(".pre-commit-config.yaml")).unwrap();
+        fs::write(
+            repository.join(".git/hooks/pre-commit"),
+            "exec make pre-commit\n",
+        )
+        .unwrap();
+        fs::write(repository.join("Makefile"), "pre-commit:\n\tsmells check\n").unwrap();
+        let mut checks = Vec::new();
+        append_governance_checks(&backend, &backend.join("quality-policy.json"), &mut checks);
+        assert_eq!(checks[4].detail, "Makefile runs smells");
         fs::write(backend.join("AGENTS.md"), "").unwrap();
         let mut checks = Vec::new();
         append_governance_checks(&backend, &backend.join("quality-policy.json"), &mut checks);

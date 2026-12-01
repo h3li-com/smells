@@ -2,3 +2,4 @@
 .DS_Store
 /lcov.info
 /smells-findings.log
+/smells-report.json
