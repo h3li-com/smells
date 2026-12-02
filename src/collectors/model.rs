@@ -237,22 +237,22 @@ pub(crate) fn class_bases(header: &str, language: &str, name: &str) -> Vec<Strin
             });
     }
     let tail = without_brackets(tail, '<', '>');
-    let words = simple_names(&tail);
+    let clause = tail.split(['{', '\n']).next().unwrap_or_default();
+    // Each `extends`/`implements` keyword or comma ends one heritage entry, whose
+    // base is its last simple name, as in `ns.Base`.
     let mut bases = Vec::new();
-    for marker in ["extends", "implements"] {
-        if !words.iter().any(|word| word == marker) {
-            continue;
+    let mut heritage = false;
+    for entry in clause.split(',') {
+        let mut base = None;
+        for word in simple_names(entry) {
+            if word == "extends" || word == "implements" {
+                bases.extend(base.take().filter(|_| heritage));
+                heritage = true;
+            } else {
+                base = Some(word);
+            }
         }
-        let clause = tail
-            .split(['{', '\n'])
-            .next()
-            .unwrap_or_default()
-            .split_once(marker)
-            .map_or("", |(_, clause)| clause)
-            .split("implements")
-            .next()
-            .unwrap_or_default();
-        bases.extend(clause.split(',').filter_map(last_name));
+        bases.extend(base.filter(|_| heritage));
     }
     bases.sort();
     bases.dedup();
@@ -1649,6 +1649,14 @@ mod tests {
             ["ShapeRenderer"]
         );
         assert!(typescript("class Plain<T extends Base>", "Plain").is_empty());
+        assert_eq!(
+            typescript(
+                "class Audit extends implementsBase implements extendsPort, ns.Clock {",
+                "Audit"
+            ),
+            ["Clock", "extendsPort", "implementsBase"]
+        );
+        assert_eq!(without_brackets("a>b<c<d>>e", '<', '>'), "a>be");
         assert_eq!(
             class_bases(
                 "class Store(Repository[T], Generic[T], metaclass=ABCMeta):",

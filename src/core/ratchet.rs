@@ -103,8 +103,12 @@ fn legacy_review_keys(reference: Option<&Report>, candidate: &Report) -> BTreeSe
 
 impl RatchetSummary {
     pub(crate) fn is_legacy_review(&self, finding: &Finding) -> bool {
-        is_review(finding) && self.legacy_review_keys.contains(&finding_key(finding))
+        is_legacy_review(&self.legacy_review_keys, finding)
     }
+}
+
+fn is_legacy_review(legacy_review_keys: &BTreeSet<FindingKey>, finding: &Finding) -> bool {
+    is_review(finding) && legacy_review_keys.contains(&finding_key(finding))
 }
 
 /// Extract a deterministic numeric burden for ordering findings within one rule.
@@ -330,7 +334,7 @@ pub(crate) fn apply_ratchet(
         .evidence
         .findings
         .iter()
-        .filter(|finding| is_review(finding) && legacy_review_keys.contains(&finding_key(finding)))
+        .filter(|finding| is_legacy_review(&legacy_review_keys, finding))
         .count();
 
     let new_suppressions = candidate_suppressions.saturating_sub(reference_suppressions);

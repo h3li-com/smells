@@ -1015,6 +1015,17 @@ mod tests {
     }
 
     #[test]
+    fn two_arm_ladders_dispatch_but_chained_comparisons_do_not() {
+        let two_arms = "def quote(carrier):\n    if carrier == \"ups\":\n        pass\n    elif carrier == \"dhl\":\n        pass\n";
+        assert_eq!(
+            sites_of("python", "a.py", two_arms),
+            [["\"dhl\"", "\"ups\""]]
+        );
+        let chained = "def quote(carrier, x):\n    if carrier == \"ups\" == x:\n        pass\n    elif carrier == \"dhl\":\n        pass\n";
+        assert!(sites_of("python", "a.py", chained).is_empty());
+    }
+
+    #[test]
     fn typescript_else_if_ladders_count_once_and_share_switch_labels() {
         let source = "function fee(m: M) {\n  if (m.kind === 'card') { return 1; } else if (m.kind === 'paypal') { return 2; } else if ('cash' == m.kind) { return 3; } else { return 0; }\n}\nfunction days(m: M) {\n  switch (m.kind) { case 'card': return 1; case 'paypal': return 2; case 'cash': return 3; }\n}\nfunction other(m: M) {\n  if (m.kind === 'card') { return 1; } else if (m.size !== 2) { return 2; }\n}\n";
         let labels = ["'card'", "'cash'", "'paypal'"].map(String::from).to_vec();

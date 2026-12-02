@@ -803,6 +803,8 @@ fn all_active_default_uses_built_in_collectors_without_provider_evidence() {
     );
     assert_eq!(value["errors"], json!([]));
     assert_eq!(value["summary"]["error_smell_patterns"], 0);
+    // Refused Bequest and Parallel Inheritance Hierarchies need inheritance Rust lacks.
+    assert_eq!(value["summary"]["not_applicable_smell_patterns"], 2);
 }
 
 #[test]
@@ -3314,6 +3316,55 @@ fn git_reference_ratchet_passes_legacy_blocks_regression_and_records_burndown() 
         hook_stdout
             .contains("base: HEAD | legacy: 0 | legacy_review: 0 | delta: -1 | new_ignores: 0"),
         "{hook_stdout}"
+    );
+}
+
+#[test]
+fn base_finding_log_lists_new_review_findings_and_omits_legacy_ones() {
+    let signature = "(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 { a + b + c + d + e + f + g + h }";
+    let workspace = Workspace::new(&format!("pub fn legacy{signature}\n"));
+    init_git_repo(&workspace.path);
+    git_stage_and_commit(&workspace.path, "initial legacy debt");
+    workspace.source(
+        "src/lib.rs",
+        &format!("pub fn legacy{signature}\npub fn fresh{signature}\n"),
+    );
+    let staged = Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&workspace.path)
+        .output()
+        .unwrap();
+    assert!(staged.status.success(), "git add failed: {staged:?}");
+    let log_path = workspace.path.join("findings.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_smells"))
+        .args([
+            "check",
+            "--staged",
+            "--base",
+            "HEAD",
+            "--policy",
+            "quality-policy.json",
+            "--format",
+            "table",
+            "--log",
+            log_path.to_str().unwrap(),
+        ])
+        .current_dir(&workspace.path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_text.contains("legacy: 1 | legacy_review: 1 |"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("| review | rust.primitive_slots | src/lib.rs:2:8 |"),
+        "{log_text}"
+    );
+    assert!(
+        !log_text.contains("| review | rust.primitive_slots | src/lib.rs:1:8 |"),
+        "{log_text}"
     );
 }
 

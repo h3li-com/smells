@@ -167,3 +167,15 @@ pub(super) fn guidance(registry: &Registry) -> BTreeMap<String, Guidance> {
         .map(|entry| (entry.rule_id.clone(), entry))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{RESEARCH_GATE_END, review_steps};
+
+    #[test]
+    fn review_steps_drop_only_the_research_gate_prefix() {
+        let review = format!("NON-NEGOTIABLE RESEARCH: read it. {RESEARCH_GATE_END}Then compare.");
+        assert_eq!(review_steps(&review), "Then compare.");
+        assert_eq!(review_steps("Compare callers."), "Compare callers.");
+    }
+}

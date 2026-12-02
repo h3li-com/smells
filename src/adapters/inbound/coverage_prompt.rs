@@ -36,6 +36,15 @@ pub(crate) fn should_offer(
         && format != Some("json")
 }
 
+/// `--no-prompt` opts out exactly as a non-empty `SMELLS_NO_PROMPT` does.
+fn prompt_opt_out(no_prompt: bool, environment: Option<String>) -> Option<String> {
+    if no_prompt {
+        Some("--no-prompt".into())
+    } else {
+        environment
+    }
+}
+
 /// The file whose presence records that the offer was declined in the Git repository
 /// containing `root`; `None` outside a repository, where a decline is not remembered.
 fn declined_marker(root: &Path) -> Option<PathBuf> {
@@ -81,15 +90,14 @@ impl Terminal<io::StdinLock<'static>, io::Stderr> {
     /// `--no-prompt` was not given.
     pub(crate) fn detect(format: Option<&str>, no_prompt: bool) -> Self {
         let ci = std::env::var("CI").ok();
-        let opted_out = std::env::var("SMELLS_NO_PROMPT").ok();
+        let opted_out = prompt_opt_out(no_prompt, std::env::var("SMELLS_NO_PROMPT").ok());
         Self {
-            interactive: !no_prompt
-                && should_offer(
-                    io::stdin().is_terminal(),
-                    io::stderr().is_terminal(),
-                    [ci.as_deref(), opted_out.as_deref()],
-                    format,
-                ),
+            interactive: should_offer(
+                io::stdin().is_terminal(),
+                io::stderr().is_terminal(),
+                [ci.as_deref(), opted_out.as_deref()],
+                format,
+            ),
             input: io::stdin().lock(),
             out: io::stderr(),
         }
@@ -271,6 +279,16 @@ fn format_elapsed(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_prompt_flag_opts_out_like_the_environment_variable() {
+        assert_eq!(prompt_opt_out(true, None).as_deref(), Some("--no-prompt"));
+        assert_eq!(
+            prompt_opt_out(false, Some("1".into())).as_deref(),
+            Some("1")
+        );
+        assert_eq!(prompt_opt_out(false, None), None);
+    }
 
     #[test]
     fn offers_only_to_a_person_at_a_terminal() {

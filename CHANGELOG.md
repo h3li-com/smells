@@ -36,7 +36,8 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   - Python and TypeScript class bases drop generic arguments, type-parameter
     constraints and Python keyword arguments such as `metaclass=`, and read
     TypeScript `implements` clauses, so `class A<T> extends Base<T>` extends
-    `Base`.
+    `Base`. Heritage keywords match whole words, so a base named
+    `implementsBase` is still read.
   - Parallel Inheritance matches TypeScript subclass roles when the base name
     is neither a prefix nor a suffix, such as `ShapeRenderer` for `Shape`.
   - Python Large Class (`python.class_fields`) no longer measures enumeration

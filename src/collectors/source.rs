@@ -1262,7 +1262,10 @@ mod tests {
         );
         let measured = navigation_lines("python", "sample.py", source);
         assert_eq!(
-            measured,
+            measured
+                .into_iter()
+                .map(|(line, _, transitions, through)| (line, transitions, through))
+                .collect::<Vec<_>>(),
             [
                 (3, 4, Some(json!("order.customer.address.region.code"))),
                 (6, 2, None),
@@ -1282,7 +1285,7 @@ mod tests {
         language: &str,
         path: &str,
         source: &str,
-    ) -> Vec<(usize, u64, Option<serde_json::Value>)> {
+    ) -> Vec<(usize, usize, u64, Option<serde_json::Value>)> {
         let rule = rule(&format!("{language}.navigation_chains"));
         let input = input(&format!("{language}-v1"), &[(path, source)]);
         let model = super::super::model::source_model(&rule, &input).unwrap();
@@ -1290,12 +1293,26 @@ mod tests {
         visit_navigation_chains(&rule, &model, &input, |observation| {
             measured.push((
                 observation.location.line,
+                observation.location.column,
                 observation.measurements["transitions"],
                 observation.evidence.get("through_temporaries").cloned(),
             ));
         })
         .unwrap();
         measured
+    }
+
+    #[test]
+    fn navigation_temporaries_end_with_their_function() {
+        let source = "def f(order):\n    customer = order.customer.address\ncustomer.region.code\n";
+        let measured = navigation_lines("python", "sample.py", source);
+        assert_eq!(
+            measured
+                .iter()
+                .map(|(line, _, transitions, through)| (*line, *transitions, through.is_some()))
+                .collect::<Vec<_>>(),
+            [(2, 2, false), (3, 2, false)]
+        );
     }
 
     #[test]
@@ -1312,9 +1329,9 @@ mod tests {
         assert_eq!(
             measured
                 .iter()
-                .map(|(line, transitions, _)| (*line, *transitions))
+                .map(|(line, column, transitions, _)| (*line, *column, *transitions))
                 .collect::<Vec<_>>(),
-            [(5, 4)]
+            [(5, 5, 4)]
         );
     }
 

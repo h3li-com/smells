@@ -25,6 +25,15 @@ fn lazy_class_match(
         && lines as u64 <= maximum_lines
 }
 
+/// Python excludes keyword-only parameters with defaults, which callers may omit.
+fn parameter_metric(language: &str) -> &'static str {
+    if language == "python" {
+        "declared parameters excluding keyword-only defaults"
+    } else {
+        "declared parameters"
+    }
+}
+
 fn body_line_total(lines: usize, comments: usize) -> usize {
     lines + comments
 }
@@ -319,11 +328,7 @@ pub(super) fn source_metrics(
             &function.symbol,
             &function.location,
             function.parameters.len() - function.keyword_defaults,
-            if registry.language == "python" {
-                "declared parameters excluding keyword-only defaults"
-            } else {
-                "declared parameters"
-            },
+            parameter_metric(&registry.language),
         );
         report.maximum_with_role(
             &input.policy,
@@ -363,10 +368,19 @@ pub(super) fn source_metrics(
 mod tests {
     use super::{
         FunctionFact, body_line_total, comment_share_match, data_class_match, enough_clump_slots,
-        function_order, lazy_class_match, overlapping_functions,
+        function_order, lazy_class_match, overlapping_functions, parameter_metric,
     };
     use crate::patterns::combinations;
     use crate::report::Location;
+
+    #[test]
+    fn only_python_parameter_counts_mention_keyword_only_defaults() {
+        assert_eq!(
+            parameter_metric("python"),
+            "declared parameters excluding keyword-only defaults"
+        );
+        assert_eq!(parameter_metric("typescript"), "declared parameters");
+    }
 
     fn function(symbol: &str, path: &str, line: usize, body_range: (usize, usize)) -> FunctionFact {
         FunctionFact {

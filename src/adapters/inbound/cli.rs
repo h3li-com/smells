@@ -955,6 +955,27 @@ mod tests {
     }
 
     #[test]
+    fn check_accepts_no_prompt_once() {
+        let Ok(Command::Check(parsed)) = command(&arguments(&[
+            "check",
+            "--no-prompt",
+            "--policy",
+            "quality-policy.json",
+        ])) else {
+            panic!("check mode rejected --no-prompt");
+        };
+        assert!(parsed.no_prompt);
+
+        let Err(repeated) = command(&arguments(&["check", "--no-prompt", "--no-prompt"])) else {
+            panic!("check mode accepted repeated --no-prompt");
+        };
+        assert_eq!(
+            repeated.to_string(),
+            "unknown, repeated or invalid option: --no-prompt"
+        );
+    }
+
+    #[test]
     fn base_ref_is_validated_and_mutually_exclusive_with_evidence() {
         let Ok(Command::Check(parsed)) = command(&arguments(&[
             "check",
