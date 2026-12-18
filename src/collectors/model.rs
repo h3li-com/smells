@@ -572,7 +572,7 @@ fn rust_harness_path(path: &syn::Path) -> bool {
         name.ends_with("_test")
             || matches!(
                 name.as_str(),
-                "test" | "bench" | "quickcheck" | "rstest" | "test_case" | "test_matrix"
+                "test" | "bench" | "quickcheck" | "rstest" | "test_case" | "test_matrix" | "apply"
             )
     })
 }
@@ -1063,29 +1063,62 @@ impl<'ast> Visit<'ast> for RustModelVisitor<'_> {
     }
 }
 
-fn rust_source_model(input: &Input) -> Result<SourceModel, String> {
+fn rust_file_model(
+    path: &str,
+    source: &str,
+) -> Result<
+    (
+        SourceModel,
+        BTreeMap<String, ClassFact>,
+        RustTraitParameters,
+    ),
+    String,
+> {
     let mut model = SourceModel::default();
     let mut classes = BTreeMap::new();
     let mut traits = RustTraitParameters::default();
-    for (path, source) in &input.files {
+    model
+        .code_by_path
+        .insert(path.to_string(), code_only(path, source)?.into());
+    let file =
+        syn::parse_file(source).map_err(|error| crate::scan::parse_error_message(path, &error))?;
+    let mut references = AttributeReferences::default();
+    references.visit_file(&file);
+    model.attribute_references.extend(references.0);
+    RustModelVisitor {
+        path: path.to_string(),
+        module_path: Vec::new(),
+        test: crate::core::test_suite::conventional_test_path(path),
+        allows_unused: rust_allows_unused(&file.attrs),
+        model: &mut model,
+        classes: &mut classes,
+        traits: &mut traits,
+    }
+    .visit_file(&file);
+    Ok((model, classes, traits))
+}
+
+fn rust_source_model(input: &Input) -> Result<SourceModel, String> {
+    let sources = input.files.iter().collect::<Vec<_>>();
+    let partials = sources
+        .par_iter()
+        .map(|(path, source)| rust_file_model(path, source))
+        .collect::<Vec<_>>();
+    let mut model = SourceModel::default();
+    let mut classes = BTreeMap::new();
+    let mut traits = RustTraitParameters::default();
+    for partial in partials {
+        let (mut partial_model, mut partial_classes, mut partial_traits) = partial?;
+        model.functions.append(&mut partial_model.functions);
+        model.code_by_path.append(&mut partial_model.code_by_path);
         model
-            .code_by_path
-            .insert(path.clone(), code_only(path, source)?.into());
-        let file = syn::parse_file(source)
-            .map_err(|error| crate::scan::parse_error_message(path, &error))?;
-        let mut references = AttributeReferences::default();
-        references.visit_file(&file);
-        model.attribute_references.extend(references.0);
-        RustModelVisitor {
-            path: path.clone(),
-            module_path: Vec::new(),
-            test: crate::core::test_suite::conventional_test_path(path),
-            allows_unused: rust_allows_unused(&file.attrs),
-            model: &mut model,
-            classes: &mut classes,
-            traits: &mut traits,
+            .attribute_references
+            .append(&mut partial_model.attribute_references);
+        classes.append(&mut partial_classes);
+        traits.declared.append(&mut partial_traits.declared);
+        for (name, mut entries) in partial_traits.impls {
+            traits.impls.entry(name).or_default().append(&mut entries);
         }
-        .visit_file(&file);
     }
     traits.settle(&mut classes);
     for class in classes.values_mut() {
@@ -1156,7 +1189,7 @@ fn portable_class(
         interface: node.kind() == "interface_declaration"
             || header.contains("Protocol")
             || header.contains("ABC"),
-        private: portable_private(node, &name, ""),
+        private: portable_private(node, source, language, &name),
         fields: class_fields(node, source, authored_code, language),
         methods: Vec::new(),
         scope: CodeScope::of(crate::core::test_suite::conventional_test_path(path)),
@@ -1179,10 +1212,21 @@ fn portable_receiver(signature: &str, language: &str) -> bool {
     }
 }
 
-/// Private to the unused-code check: a `_` name or `private` modifier, unless the
+fn typescript_private_modifier(node: Node<'_>, source: &str, language: &str) -> bool {
+    if language != "typescript" {
+        return false;
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| {
+        child.kind() == "accessibility_modifier" && text_of(child, source) == "private"
+    })
+}
+
+/// Private to the unused-code check: a `_` name or a TypeScript `private` modifier
+/// (read from the AST modifier node, never from comments or bodies), unless the
 /// declaration is exported (`export function _union`) or is a single-underscore
 /// protocol hook such as `_repr_markdown_` or `_missing_`, which a framework calls.
-fn portable_private(node: Node<'_>, name: &str, signature: &str) -> bool {
+fn portable_private(node: Node<'_>, source: &str, language: &str, name: &str) -> bool {
     let mut ancestor = node.parent();
     while let Some(parent) = ancestor
         .filter(|parent| matches!(parent.kind(), "variable_declarator" | "lexical_declaration"))
@@ -1192,7 +1236,9 @@ fn portable_private(node: Node<'_>, name: &str, signature: &str) -> bool {
     let exported = ancestor.is_some_and(|parent| parent.kind() == "export_statement");
     let hook =
         name != "_" && name.starts_with('_') && name.ends_with('_') && !name.starts_with("__");
-    !exported && !hook && (name.starts_with('_') || signature.contains("private "))
+    !exported
+        && !hook
+        && (name.starts_with('_') || typescript_private_modifier(node, source, language))
 }
 
 /// A decorator keyword argument that makes pytest reach a fixture without its
@@ -1243,7 +1289,14 @@ fn python_framework_decorator(decorator: Node<'_>, source: &str) -> bool {
         || name.ends_with("serializer")
         || matches!(
             name,
-            "validates" | "validates_schema" | "pre_load" | "post_load" | "pre_dump" | "post_dump"
+            "validates"
+                | "validates_schema"
+                | "pre_load"
+                | "post_load"
+                | "pre_dump"
+                | "post_dump"
+                | "listens_for"
+                | "compiles"
         )
 }
 
@@ -1314,7 +1367,7 @@ fn portable_function(
         source: text_of(node, authored_code).into(),
         body,
         complexity: body_node.map(|body| super::complexity::portable(node, body, language)),
-        private: portable_private(node, &name, &signature),
+        private: portable_private(node, source, language, &name),
         receiver: owner.is_some() && portable_receiver(&signature, language),
         entry_point: language == "python" && python_decorated_entry_point(node, source),
         requirement: typescript_method_requirement(node),
@@ -1904,6 +1957,7 @@ mod tests {
             "#[quickcheck] fn property(input: u8) -> bool { true }\n",
             "#[rstest] fn parameterised() {}\n",
             "#[test_case(1)] fn with_case(value: u8) {}\n",
+            "#[apply(input_template)] fn applied(value: u8) {}\n",
             "#[inline] fn not_a_test() {}\n",
             "#[attest] fn not_a_harness() {}\n",
             "#[cfg_attr(unix, tokio::test(start_paused))] async fn gated() {}\n",
@@ -1931,6 +1985,7 @@ mod tests {
                 "src/main.rs::property",
                 "src/main.rs::parameterised",
                 "src/main.rs::with_case",
+                "src/main.rs::applied",
                 "src/main.rs::gated",
             ]
         );
@@ -2003,6 +2058,10 @@ mod tests {
             "    def _strip(cls, value): return value\n",
             "    @field_serializer(\"data\")\n",
             "    def _dump(self, value): return value\n",
+            "@event.listens_for(Session, \"before_flush\")\n",
+            "def _on_flush(session): pass\n",
+            "@compiles(Expr)\n",
+            "def _compile_expr(element, compiler): pass\n",
         );
         let model = source_model(
             &rule("python.unused_code"),
@@ -2017,7 +2076,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             entry_points,
-            ["_environment", "_app", "_check", "_strip", "_dump"]
+            [
+                "_environment",
+                "_app",
+                "_check",
+                "_strip",
+                "_dump",
+                "_on_flush",
+                "_compile_expr"
+            ]
         );
     }
 
@@ -2108,7 +2175,7 @@ mod tests {
                 "typescript-v1",
                 &[(
                     "src/a.spec.ts",
-                    "export function _a() {}\nexport const _b = () => 1;\nfunction _c() {}\nclass K { private d() {} }\n",
+                    "export function _a() {}\nexport const _b = () => 1;\nfunction _c() {}\nclass K { private d() {} public e() {} protected f() {} }\n",
                 )],
             ),
         )
@@ -2126,7 +2193,7 @@ mod tests {
                 "python-v1",
                 &[(
                     "app.py",
-                    "class Thing:\n    def _repr_markdown_(self): pass\n    def __eq__(self, o): pass\n    def _helper(self): pass\n",
+                    "class Thing:\n    def _repr_markdown_(self): pass\n    def __eq__(self, o): pass\n    def _helper(self): pass\n    def public_with_comment(self):\n        # mentions private word in first body comment\n        return 1\n",
                 )],
             ),
         )
@@ -2147,7 +2214,8 @@ mod tests {
             [
                 ("_repr_markdown_", false, false),
                 ("__eq__", true, false),
-                ("_helper", true, false)
+                ("_helper", true, false),
+                ("public_with_comment", false, false)
             ]
         );
     }

@@ -101,11 +101,25 @@ fn abstract_member_name() -> &'static Regex {
     })
 }
 
+/// Contextual identifier `using` (ES2025 explicit resource management makes `using`
+/// a declaration keyword only when followed on the same line by a binding identifier).
+fn contextual_using() -> &'static Regex {
+    static CONTEXTUAL_USING: OnceLock<Regex> = OnceLock::new();
+    CONTEXTUAL_USING.get_or_init(|| {
+        Regex::new(r"\b(?P<name>using)\b(?:[ \t]*(?:[?,:;)\]}!=.(+\-/*%&|^~<>]|[\r\n]|$))")
+            .expect("fixed TypeScript contextual-using compatibility regex")
+    })
+}
+
 /// Same-length repairs found on the first, failed parse tree.
 #[derive(Default)]
 struct TreeRepairs {
     /// Byte offsets of the `u` or `x` of invalid escapes in tagged templates.
     template_escapes: Vec<usize>,
+    /// Byte offsets of escaped backticks inside `template_literal_type` nodes.
+    template_type_backticks: Vec<usize>,
+    /// Byte offsets of unescaped `&` inside `jsx_attribute` string error nodes.
+    jsx_attribute_ampersands: Vec<usize>,
     /// `in` and `out` variance annotations on type parameters.
     variance_annotations: Vec<Range<usize>>,
     /// Indentation bytes before a generic call signature that needs a `;`.
@@ -215,11 +229,30 @@ fn previous_code_end(source: &str, line_start: usize) -> Option<char> {
         .and_then(|line| line.chars().last())
 }
 
-/// Overloaded generic call signatures written one per line, as in
-/// `interface Get { <K>(k: K): A\n  <K>(k: K): B }`. TypeScript separates type
-/// members by newlines, but tree-sitter reads the second `<` as type arguments
-/// of the first signature's return type. Each result is the indentation byte
-/// right before such a `<` inside `range`, which can hold a `;`.
+/// Whether `line` (starting at its first non-space byte) begins a type member where
+/// tree-sitter-typescript 0.23.2 omits an automatic semicolon: a generic call signature
+/// (`<U>(...)`) or a property whose name starts with `in` (`in?:`, `in2?:`).
+fn needs_type_member_separator(line: &str) -> bool {
+    if line.starts_with('<') {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix("in") else {
+        return false;
+    };
+    let after_name =
+        rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    let after_opt = after_name
+        .trim_start()
+        .strip_prefix(['?', '!'])
+        .unwrap_or(after_name);
+    after_opt.trim_start().starts_with([':', '('])
+}
+
+/// Overloaded generic call signatures and `in*` properties written one per line, as in
+/// `interface Get { <K>(k: K): A\n  <K>(k: K): B }` or `interface Svg { a?: T\n  in2?: T }`.
+/// TypeScript separates type members by newlines, but tree-sitter omits the automatic
+/// semicolon before `<` and `in*`. Each result is the indentation byte right before such
+/// a member inside `range`, which can hold a `;`.
 fn call_signature_separators(source: &str, range: Range<usize>) -> Vec<usize> {
     let line_starts = std::iter::once(0).chain(
         source
@@ -232,7 +265,7 @@ fn call_signature_separators(source: &str, range: Range<usize>) -> Vec<usize> {
         .filter_map(|start| {
             let indent = source[start..].find(|character| character != ' ' && character != '\t')?;
             let first = start + indent;
-            (indent > 0 && range.contains(&first) && source[first..].starts_with('<'))
+            (indent > 0 && range.contains(&first) && needs_type_member_separator(&source[first..]))
                 .then_some(first)
         })
         .filter(|first| {
@@ -255,6 +288,31 @@ fn record_call_signature_separators(node: Node<'_>, source: &str, repairs: &mut 
     }
 }
 
+fn record_template_type_backticks(node: Node<'_>, source: &str, repairs: &mut TreeRepairs) {
+    let range = node.byte_range();
+    for (offset, _) in source[range.clone()].match_indices("\\`") {
+        repairs.template_type_backticks.push(range.start + offset);
+    }
+}
+
+fn record_jsx_attribute_ampersands(node: Node<'_>, source: &str, repairs: &mut TreeRepairs) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "string" {
+            let mut string_cursor = child.walk();
+            for part in child.children(&mut string_cursor) {
+                if part.is_error() {
+                    for index in part.byte_range() {
+                        if source.as_bytes()[index] == b'&' {
+                            repairs.jsx_attribute_ampersands.push(index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn tree_repairs(node: Node<'_>, source: &str, repairs: &mut TreeRepairs) {
     if !node.has_error() {
         return;
@@ -264,6 +322,14 @@ fn tree_repairs(node: Node<'_>, source: &str, repairs: &mut TreeRepairs) {
         repairs
             .template_escapes
             .extend(template_literal_escapes(source, node.start_byte()).unwrap_or_default());
+        return;
+    }
+    if node.kind() == "template_literal_type" {
+        record_template_type_backticks(node, source, repairs);
+        return;
+    }
+    if node.kind() == "jsx_attribute" {
+        record_jsx_attribute_ampersands(node, source, repairs);
         return;
     }
     if node.kind() == "type_parameters" {
@@ -304,6 +370,13 @@ fn repair_tree_errors(bytes: &mut [u8], repairs: &TreeRepairs) {
     for &escape in &repairs.template_escapes {
         bytes[escape] = b'q';
     }
+    for &backtick in &repairs.template_type_backticks {
+        bytes[backtick] = b' ';
+        bytes[backtick + 1] = b' ';
+    }
+    for &ampersand in &repairs.jsx_attribute_ampersands {
+        bytes[ampersand] = b'_';
+    }
     for range in repairs.variance_annotations.iter().cloned() {
         blank(&mut bytes[range]);
     }
@@ -312,9 +385,14 @@ fn repair_tree_errors(bytes: &mut [u8], repairs: &TreeRepairs) {
     }
 }
 
-/// Members named `abstract` and `export type *` re-exports.
+/// Members named `abstract`, contextual `using` identifiers, and `export type *` re-exports.
 fn repair_keywords(bytes: &mut [u8], source: &str) {
     for captures in abstract_member_name().captures_iter(source) {
+        if let Some(name) = captures.name("name") {
+            bytes[name.end() - 1] = b'$';
+        }
+    }
+    for captures in contextual_using().captures_iter(source) {
         if let Some(name) = captures.name("name") {
             bytes[name.end() - 1] = b'$';
         }
@@ -684,5 +762,55 @@ mod tests {
         );
         let tree = parse(&mut parser, "type A = { abstract: 1 }\nf(a;", "broken.ts").unwrap();
         assert!(has_syntax_error(&tree));
+    }
+
+    #[test]
+    fn contextual_using_in_members_tsx_ampersands_and_template_type_backticks_reparse() {
+        let mut ts = typescript_parser();
+        let mut tsx = Parser::new();
+        tsx.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+            .unwrap();
+        for source in [
+            "interface Svg {\n  in2?: number | undefined\n  in?: string | undefined\n}",
+            "const f = (using?: string) => {\n  let x = using;\n  const [a, using] = y;\n  if (using) return using;\n};\nclass V { using(using: string): this { this.config.using = using; return this; } }",
+            "using resource = acquire();\nconst [a, using] = y;",
+            "export type ImportTypeError<T extends string> = `Please install \\`${T}\\` now`;",
+        ] {
+            let tree = parse(&mut ts, source, "compat.ts").unwrap();
+            assert!(!has_syntax_error(&tree), "{source}");
+        }
+        let jsx = "const x = <Form method=\"post\" action=\"/?index&x=a%23b#details\"><button>Go</button></Form>;";
+        let jsx_repairs = first_repairs(&mut tsx, jsx);
+        assert_eq!(
+            compatibility_source(jsx, &jsx_repairs).unwrap(),
+            "const x = <Form method=\"post\" action=\"/?index_x=a%23b#details\"><button>Go</button></Form>;"
+        );
+        let tree = parse(&mut tsx, jsx, "form.tsx").unwrap();
+        assert!(!has_syntax_error(&tree));
+
+        for broken in [
+            "interface Svg { in?: string }\nf(a;",
+            "let using;\nf(a;",
+            "export type E<T extends string> = `\\`${T}\\``;\nf(a;",
+        ] {
+            let tree = parse(&mut ts, broken, "broken.ts").unwrap();
+            assert!(has_syntax_error(&tree), "{broken}");
+        }
+        for broken_jsx in [
+            "const x = <Form action=\"/?index&x=1>;",
+            "const x = <Form onClick={a & ;} />;",
+        ] {
+            let tree = parse(&mut tsx, broken_jsx, "broken.tsx").unwrap();
+            assert!(has_syntax_error(&tree), "{broken_jsx}");
+        }
+
+        assert!(super::needs_type_member_separator("<T>(x: T): T"));
+        assert!(super::needs_type_member_separator("in?: string"));
+        assert!(super::needs_type_member_separator("in2?: number"));
+        assert!(super::needs_type_member_separator("in_val!: string"));
+        assert!(super::needs_type_member_separator("in$(): void"));
+        assert!(!super::needs_type_member_separator("foo?: string"));
+        assert!(!super::needs_type_member_separator("interface Foo {}"));
+        assert!(!super::needs_type_member_separator("in = 1"));
     }
 }
