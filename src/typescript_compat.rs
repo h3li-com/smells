@@ -245,15 +245,21 @@ fn call_signature_separators(source: &str, range: Range<usize>) -> Vec<usize> {
         .collect()
 }
 
+fn record_call_signature_separators(node: Node<'_>, source: &str, repairs: &mut TreeRepairs) {
+    if node.is_error() || matches!(node.kind(), "object_type" | "interface_body") {
+        for separator in call_signature_separators(source, node.byte_range()) {
+            if !repairs.call_signature_separators.contains(&separator) {
+                repairs.call_signature_separators.push(separator);
+            }
+        }
+    }
+}
+
 fn tree_repairs(node: Node<'_>, source: &str, repairs: &mut TreeRepairs) {
     if !node.has_error() {
         return;
     }
-    if node.is_error() {
-        repairs
-            .call_signature_separators
-            .extend(call_signature_separators(source, node.byte_range()));
-    }
+    record_call_signature_separators(node, source, repairs);
     if is_tagged_template(node, source) {
         repairs
             .template_escapes
@@ -606,6 +612,8 @@ mod tests {
             "type U = {\n  <T>(s: T): [T, F<T>]\n  <T = undefined>(): [T | undefined]\n}",
             "interface F {\n  (h: H): [H]\n  <\n    I extends Input = {},\n  >(h: H): [H, I]\n}",
             "interface M {\n  <E>(p: (c: C<E>) => P): M<E>\n  <E>(p: P): M<E>\n  name: string\n}",
+            "type S<T> = {\n  subscribe: {\n    (listener: (a: T) => void): () => void\n    <U>(selector: (state: T) => U): () => void\n  }\n}",
+            "interface S<T> {\n  (listener: (a: T) => void): () => void\n  <U>(selector: (state: T) => U): () => void\n}",
         ] {
             let tree = parse(&mut parser, source, "signatures.ts").unwrap();
             assert!(!has_syntax_error(&tree), "{source}");
@@ -626,6 +634,13 @@ mod tests {
         assert_eq!(call_signature_separators("K\n <b", 0..5), vec![2]);
         // A `<` at column zero has no indentation byte to hold a separator.
         assert!(call_signature_separators("x)\n<b", 0..5).is_empty());
+        // An error elsewhere in the file does not scan top-level expressions for `<`.
+        let non_type_error = "const x = a\n  < b;\nfunction broken( {";
+        assert!(
+            first_repairs(&mut parser, non_type_error)
+                .call_signature_separators
+                .is_empty()
+        );
     }
 
     #[test]

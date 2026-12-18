@@ -29,6 +29,13 @@ impl CodeScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum MethodRequirement {
+    #[default]
+    Required,
+    Optional,
+}
+
 #[derive(Clone)]
 pub(super) struct FunctionFact {
     pub(super) name: String,
@@ -49,6 +56,8 @@ pub(super) struct FunctionFact {
     pub(super) receiver: bool,
     /// Invoked by a harness or runtime rather than by authored code.
     pub(super) entry_point: bool,
+    /// Whether an interface/abstract method signature is optional (`foo?(): void` in TypeScript).
+    pub(super) requirement: MethodRequirement,
     pub(super) scope: CodeScope,
 }
 
@@ -519,6 +528,7 @@ fn rust_function(
         private,
         receiver: signature.receiver().is_some(),
         entry_point: false,
+        requirement: MethodRequirement::Required,
         scope: CodeScope::Production,
         name,
     }
@@ -1252,6 +1262,21 @@ fn python_decorated_entry_point(node: Node<'_>, source: &str) -> bool {
         .any(|decorator| python_framework_decorator(decorator, source))
 }
 
+fn typescript_method_requirement(node: Node<'_>) -> MethodRequirement {
+    if !matches!(
+        node.kind(),
+        "method_signature" | "abstract_method_signature"
+    ) {
+        return MethodRequirement::Required;
+    }
+    let mut cursor = node.walk();
+    if node.children(&mut cursor).any(|child| child.kind() == "?") {
+        MethodRequirement::Optional
+    } else {
+        MethodRequirement::Required
+    }
+}
+
 fn portable_function(
     node: Node<'_>,
     source: &str,
@@ -1292,10 +1317,28 @@ fn portable_function(
         private: portable_private(node, &name, &signature),
         receiver: owner.is_some() && portable_receiver(&signature, language),
         entry_point: language == "python" && python_decorated_entry_point(node, source),
+        requirement: typescript_method_requirement(node),
         scope: CodeScope::of(crate::core::test_suite::conventional_test_path(path)),
         name,
     };
     (function, owner_index)
+}
+
+/// Forward-reference type annotations written as string literals in Python
+/// (`client: "_MemcachedClient"`, `list["_Node"]`), which code masking hides.
+fn collect_python_type_string_references(
+    node: Node<'_>,
+    source: &str,
+    references: &mut BTreeSet<String>,
+) {
+    if node.kind() == "type" {
+        references.extend(simple_names(&text_of(node, source)));
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_python_type_string_references(child, source, references);
+    }
 }
 
 fn append_portable_file(
@@ -1306,6 +1349,13 @@ fn append_portable_file(
 ) -> Result<(), String> {
     let tree = parse_portable_tree(language, path, source)?;
     let authored_code = code_only_from_tree(path, source, tree.root_node());
+    if language == "python" {
+        collect_python_type_string_references(
+            tree.root_node(),
+            source,
+            &mut model.attribute_references,
+        );
+    }
     let mut class_nodes = Vec::new();
     let mut function_nodes = Vec::new();
     collect_model_nodes(
@@ -1347,6 +1397,9 @@ fn portable_source_model(language: &str, input: &Input) -> Result<SourceModel, S
         model.functions.append(&mut partial.functions);
         model.classes.append(&mut partial.classes);
         model.code_by_path.append(&mut partial.code_by_path);
+        model
+            .attribute_references
+            .append(&mut partial.attribute_references);
     }
     Ok(model)
 }
