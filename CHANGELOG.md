@@ -4,6 +4,8 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-18
+
 - Make scan output easier to read. Policy evaluations in the Finding Log and
   table output read as prose (`82% (41/50), tokens 120`, `minimum similarity
   82%`) instead of raw JSON; the JSON report is unchanged. The Finding Log
@@ -103,9 +105,6 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
     looping on cyclic or nested submodule globs, and accept attributed bodyless
     `static` declarations (`#[linkme::distributed_slice] pub static ...;`) while
     keeping other `Item::Verbatim` syntax fail-closed.
-
-## 0.7.0 - 2026-11-23
-
 - Make the first run shorter. `smells check` scans the current directory when
   neither `--path` nor `--staged` is given, and without `--log` or `--format` it
   prints a short summary that names the first three errors or blocking findings
