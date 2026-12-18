@@ -53,6 +53,25 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
     function to one whole dotted expression, so a chain split across
     temporaries is measured end to end and reported once, at the line that
     continues it. Evidence lists `through_temporaries`.
+- Fix parser and detector false positives found by dogfooding unseen open-source
+  repositories (`fd`, `reqwest`, `bat`, `requests`, `jinja`, `typer`, `ky`,
+  `zustand`, `typeorm`):
+  - TypeScript parser compatibility now inserts missing call-signature
+    separators inside `object_type` and `interface_body` nodes when a
+    newline-separated call signature returning a function type (`() => void`) is
+    followed by a generic call signature (`<U>(...)`).
+  - `typescript.port_conformance` no longer requires optional interface methods
+    (`afterLoad?(...): void`), and both TypeScript and Python
+    `port_conformance` count concrete methods inherited from authored
+    superclasses (`class A extends Base implements Port`).
+  - `python.port_conformance` skips sub-protocols extending a `Protocol` with
+    only `...` stub methods and intermediate `ABC` bases extended by other
+    authored classes.
+  - `python.unused_code` recognizes forward-reference type annotations in string
+    literals (`client: "_MemcachedClient"`) and skips `self`/`cls` overrides on
+    subclasses of external base classes (`class TextWrapper(textwrap.TextWrapper)`).
+  - `python.library_capabilities` excludes module attribute writes targeting an
+    imported module of the project itself (`typer.main.HAS_RICH = False`).
 
 ## 0.7.0 - 2026-11-23
 

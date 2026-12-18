@@ -860,11 +860,61 @@ fn unreferenced(model: &SourceModel, private: bool, name: &str) -> bool {
         && corpus_occurrences(model, name) == 1
 }
 
+fn python_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|extension| matches!(extension.to_str(), Some("py" | "pyi")))
+}
+
+fn builtin_python_base(base: &str) -> bool {
+    matches!(
+        base,
+        "object"
+            | "ABC"
+            | "Protocol"
+            | "Generic"
+            | "Enum"
+            | "IntEnum"
+            | "StrEnum"
+            | "Flag"
+            | "IntFlag"
+            | "NamedTuple"
+            | "TypedDict"
+            | "Exception"
+            | "BaseException"
+    )
+}
+
+/// Whether a Python class inherits from a base outside the scanned corpus (such as
+/// `textwrap.TextWrapper` or `unittest.TestCase`). Single-underscore receiver methods
+/// on such subclasses may override hooks invoked by that external superclass.
+fn has_external_python_base(model: &SourceModel, class: &ClassFact) -> bool {
+    python_path(&class.location.path)
+        && class.bases.iter().any(|base| {
+            !builtin_python_base(base)
+                && contracts::resolve_declared_base(model, class, base, false)
+                    .is_none_or(|resolved| resolved.symbol == class.symbol)
+        })
+}
+
+fn python_external_override_methods(model: &SourceModel) -> BTreeSet<&str> {
+    model
+        .classes
+        .iter()
+        .filter(|class| has_external_python_base(model, class))
+        .flat_map(|class| class.methods.iter())
+        .filter(|method| method.receiver)
+        .map(|method| method.symbol.as_str())
+        .collect()
+}
+
 pub(super) fn unused_code(model: &SourceModel) -> Vec<Observation> {
+    let external_overrides = python_external_override_methods(model);
     let functions = model
         .functions
         .iter()
         .filter(|function| !function.entry_point)
+        .filter(|function| !external_overrides.contains(function.symbol.as_str()))
         .filter(|function| unreferenced(model, function.private, &function.name))
         .map(|function| (&function.location, &function.symbol, function.scope));
     let classes = model
@@ -1094,6 +1144,7 @@ mod tests {
             private: false,
             receiver: false,
             entry_point: false,
+            requirement: super::model::MethodRequirement::Required,
             scope: CodeScope::Production,
         }
     }
@@ -1493,6 +1544,76 @@ mod tests {
         assert_eq!(
             observations[0].evidence["symbols"],
             json!(["src/domain.rs::_Unused"])
+        );
+    }
+
+    #[test]
+    fn python_unused_code_recognizes_string_type_annotations_and_external_base_overrides() {
+        let source = concat!(
+            "import textwrap\n",
+            "from typing import Protocol\n",
+            "\n",
+            "class _ReferencedProto(Protocol):\n",
+            "    def get(self, key: str) -> bytes: ...\n",
+            "\n",
+            "class _UnusedProto(Protocol):\n",
+            "    def get(self, key: str) -> bytes: ...\n",
+            "\n",
+            "def use(client: \"_ReferencedProto\") -> list[\"_ReferencedProto\"]:\n",
+            "    note = \"_UnusedProto\"\n",
+            "    return [client]\n",
+            "\n",
+            "class TextWrapper(textwrap.TextWrapper):\n",
+            "    def _handle_long_word(self, chunks):\n",
+            "        return chunks\n",
+            "\n",
+            "class AuthoredBase:\n",
+            "    pass\n",
+            "\n",
+            "class AuthoredChild(AuthoredBase):\n",
+            "    def _dead_child_helper(self):\n",
+            "        return 1\n",
+            "\n",
+            "class PlainException(Exception):\n",
+            "    def _dead_exception_helper(self):\n",
+            "        return 2\n",
+        );
+        let input = Input::fixture(
+            "python-v1",
+            BTreeMap::from([("src/cache.py".into(), source.into())]),
+        );
+        let model =
+            super::super::model::source_model(&portable_rule("python.unused_code", &[]), &input)
+                .unwrap();
+        let observations = unused_code(&model);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(
+            observations[0].evidence["symbols"],
+            json!([
+                "src/cache.py::AuthoredChild._dead_child_helper",
+                "src/cache.py::PlainException._dead_exception_helper",
+                "src/cache.py::_UnusedProto"
+            ])
+        );
+
+        let ts_input = Input::fixture(
+            "typescript-v1",
+            BTreeMap::from([(
+                "src/child.ts".into(),
+                "export class Child extends ExternalBase { private _dead() { return 1; } }\n"
+                    .into(),
+            )]),
+        );
+        let ts_model = super::super::model::source_model(
+            &portable_rule("typescript.unused_code", &[]),
+            &ts_input,
+        )
+        .unwrap();
+        let ts_observations = unused_code(&ts_model);
+        assert_eq!(ts_observations.len(), 1);
+        assert_eq!(
+            ts_observations[0].evidence["symbols"],
+            json!(["src/child.ts::Child._dead"])
         );
     }
 

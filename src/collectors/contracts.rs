@@ -1,6 +1,6 @@
 use super::{
     common::{location_at, observation, primitive_type},
-    model::{ClassFact, SourceModel},
+    model::{ClassFact, MethodRequirement, SourceModel},
     syntax::{code_only, import_statements},
 };
 use crate::{core::model::Input, evidence::Observation, names::dunder, policy::Rule};
@@ -378,14 +378,19 @@ fn python_abstract_methods(port: &ClassFact) -> BTreeSet<&str> {
 }
 
 /// Methods an implementation must supply: a Rust trait method with a default body is
-/// provided (even when a cfg-gated twin declaration has none), and an ABC requires only its abstract methods (a Protocol requires all).
+/// provided (even when a cfg-gated twin declaration has none), an optional TypeScript
+/// interface method (`foo?(): void`) is optional, and a Python ABC requires only its
+/// abstract methods (a Protocol requires all).
 fn required_methods<'a>(language: &str, port: &'a ClassFact) -> BTreeSet<&'a str> {
     let abstract_only =
         (language == "python" && !python_protocol(port)).then(|| python_abstract_methods(port));
     let provided = port
         .methods
         .iter()
-        .filter(|method| language == "rust" && method.body.is_some())
+        .filter(|method| {
+            (language == "rust" && method.body.is_some())
+                || (language == "typescript" && method.requirement == MethodRequirement::Optional)
+        })
         .map(|method| method.name.as_str())
         .collect::<BTreeSet<_>>();
     port.methods
@@ -400,12 +405,101 @@ fn required_methods<'a>(language: &str, port: &'a ClassFact) -> BTreeSet<&'a str
         .collect()
 }
 
-fn port_observation(language: &str, implementation: &ClassFact, port: &ClassFact) -> Observation {
-    let implemented = implementation
+/// Method names satisfied by `implementation`, including concrete methods inherited
+/// from authored non-interface superclasses (e.g. `class A extends Base implements Port`).
+fn implemented_methods<'a>(
+    language: &str,
+    model: &'a SourceModel,
+    implementation: &'a ClassFact,
+) -> BTreeSet<&'a str> {
+    let mut names = implementation
         .methods
         .iter()
         .map(|method| method.name.as_str())
         .collect::<BTreeSet<_>>();
+    let mut visited = BTreeSet::from([implementation.symbol.as_str()]);
+    let mut pending = non_interface_bases(model, implementation);
+    while let Some(ancestor) = pending.pop() {
+        if !visited.insert(ancestor.symbol.as_str()) {
+            continue;
+        }
+        names.extend(concrete_ancestor_methods(language, ancestor));
+        pending.extend(non_interface_bases(model, ancestor));
+    }
+    names
+}
+
+fn non_interface_bases<'a>(model: &'a SourceModel, class: &ClassFact) -> Vec<&'a ClassFact> {
+    declared_bases(class)
+        .into_iter()
+        .filter_map(|base| resolve_declared_base(model, class, base, false))
+        .filter(|base| !base.interface)
+        .collect()
+}
+
+fn concrete_ancestor_methods<'a>(language: &str, ancestor: &'a ClassFact) -> Vec<&'a str> {
+    let abstract_names = (language == "python").then(|| python_abstract_methods(ancestor));
+    ancestor
+        .methods
+        .iter()
+        .filter(|method| match language {
+            "typescript" => method.body.is_some(),
+            "python" => abstract_names
+                .as_ref()
+                .is_none_or(|names| !names.contains(method.name.as_str())),
+            _ => true,
+        })
+        .map(|method| method.name.as_str())
+        .collect()
+}
+
+/// A Python class extending a `Protocol` whose own declared methods are all `...`
+/// stubs defines a sub-protocol rather than a concrete implementation.
+fn python_sub_protocol(implementation: &ClassFact) -> bool {
+    !implementation.methods.is_empty()
+        && implementation.methods.iter().all(|method| {
+            method
+                .body
+                .as_deref()
+                .is_some_and(|body| body.trim() == "...")
+        })
+}
+
+/// A Python class inheriting from an `ABC` that is itself extended by another authored
+/// class is an intermediate abstract base, not a leaf implementation.
+fn python_intermediate_abc(model: &SourceModel, implementation: &ClassFact) -> bool {
+    model.classes.iter().any(|other| {
+        other.symbol != implementation.symbol
+            && declared_bases(other).into_iter().any(|base| {
+                resolve_declared_base(model, other, base, false)
+                    .is_some_and(|resolved| resolved.symbol == implementation.symbol)
+            })
+    })
+}
+
+fn skip_python_abstract_port(
+    language: &str,
+    model: &SourceModel,
+    implementation: &ClassFact,
+    port: &ClassFact,
+) -> bool {
+    if language != "python" {
+        return false;
+    }
+    if python_protocol(port) {
+        python_sub_protocol(implementation)
+    } else {
+        python_intermediate_abc(model, implementation)
+    }
+}
+
+fn port_observation(
+    language: &str,
+    model: &SourceModel,
+    implementation: &ClassFact,
+    port: &ClassFact,
+) -> Observation {
+    let implemented = implemented_methods(language, model, implementation);
     let required = required_methods(language, port);
     let missing = required
         .difference(&implemented)
@@ -419,7 +513,7 @@ fn port_observation(language: &str, implementation: &ClassFact, port: &ClassFact
             "collector": "authored_port_shape_v1",
             "port": port.symbol,
             "missing_methods": missing,
-            "scope": "declared interface/Protocol method names and ABC abstract methods; Rust trait defaults are provided; Rust impls holding item macros are unknown",
+            "scope": "declared required interface/Protocol method names and ABC abstract methods, including concrete methods inherited from authored superclasses; optional TypeScript interface methods and Rust trait defaults are not required; Python sub-protocols and intermediate ABC bases are not concrete implementors; Rust impls holding item macros are unknown",
         }),
     );
     candidate.related_symbols.push(port.symbol.clone());
@@ -444,13 +538,16 @@ pub(super) fn port_conformance(
             .into_iter()
             .filter_map(|base| resolve_declared_base(model, implementation, base, true))
         {
+            if skip_python_abstract_port(language, model, implementation, port) {
+                continue;
+            }
             let key = (
                 implementation.location.path.clone(),
                 implementation.name.clone(),
                 port.name.clone(),
             );
             if !macro_implementations.contains(&key) {
-                observations.push(port_observation(language, implementation, port));
+                observations.push(port_observation(language, model, implementation, port));
             }
         }
     }
@@ -1142,6 +1239,228 @@ fn python_bound_name(item: &str) -> &str {
     }
 }
 
+fn record_python_package_modules(path: &Path, root: &Path, paths: &mut BTreeSet<String>) {
+    let Some(root_name) = root.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let mut segments = vec![root_name.to_string()];
+    paths.insert(root_name.to_string());
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        if let Component::Normal(name) = component
+            && let Some(name) = name.to_str()
+        {
+            segments.push(name.to_string());
+            paths.insert(segments.join("."));
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|name| name.to_str())
+        && stem != "__init__"
+    {
+        segments.push(stem.to_string());
+        paths.insert(segments.join("."));
+    }
+}
+
+fn is_python_package_dir(directory: &Path, files: &BTreeMap<String, String>) -> bool {
+    files.contains_key(&format!("{}/__init__.py", directory.display()))
+}
+
+/// Dotted Python module paths belonging to the scanned repository: packages
+/// (`pkg`, `pkg.sub`) and modules (`pkg.mod`, `standalone`).
+fn python_authored_module_paths(files: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for path in files
+        .keys()
+        .map(Path::new)
+        .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
+    {
+        let top = path
+            .ancestors()
+            .skip(1)
+            .take_while(|directory| is_python_package_dir(directory, files))
+            .last();
+        match top {
+            Some(root) => record_python_package_modules(path, root, &mut paths),
+            None => {
+                if let Some(stem) = path.file_stem().and_then(|name| name.to_str()) {
+                    paths.insert(stem.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn python_file_package(path: &str, files: &BTreeMap<String, String>) -> Vec<String> {
+    let mut parts = Path::new(path)
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| is_python_package_dir(directory, files))
+        .filter_map(|directory| directory.file_name().and_then(|name| name.to_str()))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    parts.reverse();
+    parts
+}
+
+fn resolve_python_from_module(
+    path: &str,
+    module: &str,
+    files: &BTreeMap<String, String>,
+) -> Option<String> {
+    let module = module.trim();
+    let dots = module.bytes().take_while(|byte| *byte == b'.').count();
+    if dots == 0 {
+        return Some(module.to_string());
+    }
+    let mut package = python_file_package(path, files);
+    for _ in 1..dots {
+        package.pop()?;
+    }
+    let suffix = &module[dots..];
+    if !suffix.is_empty() {
+        package.extend(suffix.split('.').map(str::to_string));
+    }
+    (!package.is_empty()).then(|| package.join("."))
+}
+
+fn clean_import_item(item: &str) -> &str {
+    item.trim_matches(|c: char| c.is_whitespace() || "()\\".contains(c))
+}
+
+fn record_from_import_aliases(
+    path: &str,
+    rest: &str,
+    files: &BTreeMap<String, String>,
+    authored_module_paths: &BTreeSet<String>,
+    aliases: &mut BTreeMap<String, String>,
+) {
+    let (module, bound) = rest.split_once(" import ").unwrap_or_default();
+    let Some(base) = resolve_python_from_module(path, module, files) else {
+        return;
+    };
+    for item in bound.split(',') {
+        let cleaned = clean_import_item(item);
+        let (orig, local) = cleaned
+            .split_once(" as ")
+            .map_or((cleaned, cleaned), |(orig, alias)| {
+                (orig.trim(), alias.trim())
+            });
+        let candidate = format!("{base}.{orig}");
+        if authored_module_paths.contains(&candidate) {
+            aliases.insert(local.to_string(), candidate);
+        }
+    }
+}
+
+fn record_direct_import_aliases(
+    rest: &str,
+    authored_module_paths: &BTreeSet<String>,
+    aliases: &mut BTreeMap<String, String>,
+) {
+    for item in rest.split(',') {
+        let cleaned = clean_import_item(item);
+        let (target, local) = cleaned.split_once(" as ").map_or_else(
+            || {
+                let root = cleaned.split('.').next().unwrap_or_default();
+                (root, root)
+            },
+            |(module, alias)| (module.trim(), alias.trim()),
+        );
+        if authored_module_paths.contains(target) {
+            aliases.insert(local.to_string(), target.to_string());
+        }
+    }
+}
+
+/// Local names in `path` that refer to authored Python modules (via `import pkg`,
+/// `import pkg.sub as alias`, or `from pkg import sub [as alias]`), mapped to their
+/// full dotted authored module path.
+fn python_authored_module_aliases(
+    path: &str,
+    source: &str,
+    files: &BTreeMap<String, String>,
+    authored_module_paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut aliases = BTreeMap::new();
+    for statement in import_statements(path, source)? {
+        let statement = statement.split('#').next().unwrap_or_default().trim();
+        if let Some(rest) = statement.strip_prefix("from ") {
+            record_from_import_aliases(path, rest, files, authored_module_paths, &mut aliases);
+        } else if let Some(rest) = statement.strip_prefix("import ") {
+            record_direct_import_aliases(rest, authored_module_paths, &mut aliases);
+        }
+    }
+    Ok(aliases)
+}
+
+/// Whether a Python assignment or `setattr` mutates an attribute on one of the
+/// project's own imported modules (such as `typer.main.HAS_RICH = False`), rather
+/// than a third-party library module or object.
+fn authored_module_target(
+    matched: &str,
+    aliases: &BTreeMap<String, String>,
+    authored_module_paths: &BTreeSet<String>,
+) -> bool {
+    let object = mutated_object(matched).trim();
+    if object.is_empty() {
+        return false;
+    }
+    let (root, rest) = object.split_once('.').unwrap_or((object, ""));
+    let Some(prefix) = aliases.get(root.trim()) else {
+        return false;
+    };
+    let target = if rest.is_empty() {
+        prefix.clone()
+    } else {
+        let rest = rest.split('.').map(str::trim).collect::<Vec<_>>().join(".");
+        format!("{prefix}.{rest}")
+    };
+    authored_module_paths.contains(&target)
+}
+
+struct PythonLibraryContext<'model> {
+    authored: BTreeSet<String>,
+    classes: AuthoredClasses<'model>,
+    authored_modules: BTreeSet<String>,
+    authored_module_paths: BTreeSet<String>,
+}
+
+impl<'model> PythonLibraryContext<'model> {
+    fn new(model: &'model SourceModel, files: &BTreeMap<String, String>) -> Self {
+        Self {
+            authored: authored_settable_attributes(model),
+            classes: AuthoredClasses::new(model),
+            authored_modules: python_authored_modules(files),
+            authored_module_paths: python_authored_module_paths(files),
+        }
+    }
+
+    fn filter_failures<'code>(
+        &self,
+        path: &str,
+        source: &str,
+        files: &BTreeMap<String, String>,
+        candidates: Vec<regex::Match<'code>>,
+    ) -> Result<Vec<regex::Match<'code>>, String> {
+        let imported = python_imported_names(path, source, &self.authored_modules)?;
+        let aliases =
+            python_authored_module_aliases(path, source, files, &self.authored_module_paths)?;
+        Ok(candidates
+            .into_iter()
+            .filter(|failure| library_target(failure.as_str(), None))
+            .filter(|failure| {
+                !authored_attribute_assignment(failure.as_str(), &self.authored, &imported)
+            })
+            .filter(|failure| !self.classes.target(failure.as_str(), &imported))
+            .filter(|failure| {
+                !authored_module_target(failure.as_str(), &aliases, &self.authored_module_paths)
+            })
+            .collect())
+    }
+}
+
 pub(super) fn library_capabilities(
     rule: &Rule,
     model: &SourceModel,
@@ -1150,40 +1469,28 @@ pub(super) fn library_capabilities(
     if rule.id.starts_with("rust.") {
         return Ok(rust_library_capabilities(model));
     }
-    let typescript = rule_language(rule) == "typescript";
-    let authored = if typescript {
-        BTreeSet::new()
-    } else {
-        authored_settable_attributes(model)
-    };
-    let classes = AuthoredClasses::new(model);
-    let authored_modules = python_authored_modules(&input.files);
+    let python = (rule_language(rule) != "typescript")
+        .then(|| PythonLibraryContext::new(model, &input.files));
     let workaround = workaround_expression();
     let mut observations = Vec::new();
     for (path, source) in &input.files {
         let code = code_only(path, source)?;
-        let mut failures = workaround
+        let candidates = workaround
             .find_iter(&code)
             .filter(|failure| chain_root(&code, failure.as_str(), failure.start()))
-            .peekable();
-        if failures.peek().is_none() {
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
             continue;
         }
-        let imported = typescript
-            .then(|| typescript_imported_names(path, source, &code))
-            .transpose()?;
-        let python_imported = if typescript {
-            BTreeSet::new()
+        let failures = if let Some(context) = &python {
+            context.filter_failures(path, source, &input.files, candidates)?
         } else {
-            python_imported_names(path, source, &authored_modules)?
+            let imported = typescript_imported_names(path, source, &code)?;
+            candidates
+                .into_iter()
+                .filter(|failure| library_target(failure.as_str(), Some(&imported)))
+                .collect()
         };
-        let failures = failures
-            .filter(|failure| library_target(failure.as_str(), imported.as_ref()))
-            .filter(|failure| {
-                !authored_attribute_assignment(failure.as_str(), &authored, &python_imported)
-            })
-            .filter(|failure| typescript || !classes.target(failure.as_str(), &python_imported))
-            .collect::<Vec<_>>();
         if let Some(first) = failures.first() {
             observations.push(observation(
                 format!("{path}::library-extension-workarounds"),
@@ -1191,7 +1498,7 @@ pub(super) fn library_capabilities(
                 [("failures", failures.len() as u64)],
                 json!({
                     "collector": "authored_library_extension_workaround_v1",
-                    "scope": "prototype or imported/foreign attribute mutation and setattr on a non-receiver; Python mutations of an authored class object or its methods are excluded; optional capability tests may replace this evidence",
+                    "scope": "prototype or imported/foreign attribute mutation and setattr on a non-receiver; Python mutations of an authored class, authored module, or authored setter/field are excluded; optional capability tests may replace this evidence",
                 }),
             ));
         }
@@ -1231,6 +1538,7 @@ mod tests {
             private: false,
             receiver: false,
             entry_point: false,
+            requirement: MethodRequirement::Required,
             scope: CodeScope::Production,
         }
     }
@@ -1801,6 +2109,123 @@ impl Wake for LocalWaker { fn wake(self) {} }
     }
 
     #[test]
+    fn typescript_port_conformance_skips_optional_methods_and_counts_inherited_methods() {
+        let source = concat!(
+            "export interface Subscriber {\n",
+            "  beforeInsert?(event: string): void;\n",
+            "  required(arg?: string): void;\n",
+            "}\n",
+            "export abstract class BaseRunner {\n",
+            "  shared(): void {}\n",
+            "  abstract abstractOnly(): void;\n",
+            "}\n",
+            "export interface Runner {\n",
+            "  shared(): void;\n",
+            "  abstractOnly(): void;\n",
+            "  run(): void;\n",
+            "}\n",
+            "export class ConcreteSubscriber implements Subscriber {\n",
+            "  required(arg?: string): void {}\n",
+            "}\n",
+            "export class MissingRequired implements Subscriber {}\n",
+            "export class CompleteRunner extends BaseRunner implements Runner {\n",
+            "  abstractOnly(): void {}\n",
+            "  run(): void {}\n",
+            "}\n",
+            "export class IncompleteRunner extends BaseRunner implements Runner {\n",
+            "  run(): void {}\n",
+            "}\n",
+        );
+        let files = BTreeMap::from([("src/ports.ts".to_string(), source.to_string())]);
+        let fixture = Input::fixture("typescript-v1", files);
+        let rule = rule("typescript.port_conformance");
+        let model = crate::collectors::model::source_model(&rule, &fixture).unwrap();
+        let observations = port_conformance(&rule, &model, &fixture).unwrap();
+        let missing = observations
+            .iter()
+            .map(|obs| (obs.symbol.as_str(), obs.evidence["missing_methods"].clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(missing["src/ports.ts::ConcreteSubscriber"], json!([]));
+        assert_eq!(
+            missing["src/ports.ts::MissingRequired"],
+            json!(["required"])
+        );
+        assert_eq!(missing["src/ports.ts::CompleteRunner"], json!([]));
+        assert_eq!(
+            missing["src/ports.ts::IncompleteRunner"],
+            json!(["abstractOnly"])
+        );
+    }
+
+    #[test]
+    fn python_port_conformance_skips_sub_protocols_and_intermediate_abcs() {
+        let source = concat!(
+            "from abc import ABC, abstractmethod\n",
+            "from typing import Protocol\n",
+            "\n",
+            "class BaseProto(Protocol):\n",
+            "    def gettext(self, msg: str) -> str: ...\n",
+            "\n",
+            "class SubProto(BaseProto):\n",
+            "    def pgettext(self, ctx: str, msg: str) -> str: ...\n",
+            "\n",
+            "class BrokenProtoImpl(BaseProto):\n",
+            "    def extra(self) -> int:\n",
+            "        return 1\n",
+            "\n",
+            "class Param(ABC):\n",
+            "    @abstractmethod\n",
+            "    def parse(self) -> None: ...\n",
+            "    @abstractmethod\n",
+            "    def format(self) -> str: ...\n",
+            "\n",
+            "class MidParam(Param):\n",
+            "    def parse(self) -> None:\n",
+            "        pass\n",
+            "\n",
+            "class LeafParam(MidParam):\n",
+            "    def format(self) -> str:\n",
+            "        return ''\n",
+            "\n",
+            "class ConcreteBase:\n",
+            "    def gettext(self, msg: str) -> str:\n",
+            "        return msg\n",
+            "\n",
+            "class AbstractMixin:\n",
+            "    @abstractmethod\n",
+            "    def parse(self) -> None: ...\n",
+            "\n",
+            "class MixinLeaf(AbstractMixin, Param):\n",
+            "    def format(self) -> str:\n",
+            "        return ''\n",
+            "\n",
+            "class InheritedProtoImpl(ConcreteBase, BaseProto):\n",
+            "    pass\n",
+            "\n",
+            "class UnimplementedLeaf(Param):\n",
+            "    pass\n",
+        );
+        let files = BTreeMap::from([("src/ports.py".to_string(), source.to_string())]);
+        let fixture = Input::fixture("python-v1", files);
+        let rule = rule("python.port_conformance");
+        let model = crate::collectors::model::source_model(&rule, &fixture).unwrap();
+        let observations = port_conformance(&rule, &model, &fixture).unwrap();
+        let missing = observations
+            .iter()
+            .map(|obs| (obs.symbol.as_str(), obs.evidence["missing_methods"].clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(!missing.contains_key("src/ports.py::SubProto"));
+        assert!(!missing.contains_key("src/ports.py::MidParam"));
+        assert_eq!(missing["src/ports.py::BrokenProtoImpl"], json!(["gettext"]));
+        assert_eq!(missing["src/ports.py::InheritedProtoImpl"], json!([]));
+        assert_eq!(missing["src/ports.py::MixinLeaf"], json!(["parse"]));
+        assert_eq!(
+            missing["src/ports.py::UnimplementedLeaf"],
+            json!(["format", "parse"])
+        );
+    }
+
+    #[test]
     fn rust_extension_traits_over_authored_traits_are_not_library_workarounds() {
         let mut handler = class("src/handler.rs", "Handler", "Handler");
         handler.interface = true;
@@ -1992,6 +2417,78 @@ impl Wake for LocalWaker { fn wake(self) {} }
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].measurements["failures"], 2);
         assert_eq!(observations[0].location.line, 14);
+    }
+
+    #[test]
+    fn python_module_global_writes_on_authored_modules_are_not_library_workarounds() {
+        let files = BTreeMap::from([
+            ("typer/__init__.py".to_string(), String::new()),
+            ("typer/main.py".to_string(), "HAS_RICH = True\n".to_string()),
+            ("typer/sub/__init__.py".to_string(), String::new()),
+            (
+                "typer/sub/leaf.py".to_string(),
+                "FLAG = False\n".to_string(),
+            ),
+            (
+                "typer/sub/helper.py".to_string(),
+                concat!(
+                    "from .. import main as rel_main\n",
+                    "from ..sub import leaf as sl\n",
+                    "from . import leaf\n",
+                    "setattr(rel_main, 'HAS_RICH', False)\n",
+                    "setattr(sl, 'FLAG', True)\n",
+                    "setattr(leaf, 'FLAG', True)\n",
+                )
+                .to_string(),
+            ),
+            (
+                "tests/test_rich.py".to_string(),
+                concat!(
+                    "import typer, \\\n    typer.main as tm\n",
+                    "from typer import (\n    main,\n)\n",
+                    "import requests\n",
+                    "typer.main.HAS_RICH = False\n",
+                    "setattr(tm, 'HAS_RICH', False)\n",
+                    "setattr(main, 'HAS_RICH', False)\n",
+                    "setattr(typer.main, 'HAS_RICH', False)\n",
+                    "typer.unknown_proxy.flag = True\n",
+                    "requests.adapters.DEFAULT_RETRIES = 5\n",
+                )
+                .to_string(),
+            ),
+        ]);
+        assert_eq!(
+            python_file_package("typer/sub/helper.py", &files),
+            vec!["typer", "sub"]
+        );
+        assert_eq!(
+            resolve_python_from_module("typer/sub/helper.py", "..sub", &files),
+            Some("typer.sub".to_string())
+        );
+        assert_eq!(
+            resolve_python_from_module("typer/sub/helper.py", ".", &files),
+            Some("typer.sub".to_string())
+        );
+        assert_eq!(
+            resolve_python_from_module("tests/test_rich.py", ".", &files),
+            None
+        );
+        assert_eq!(
+            resolve_python_from_module("typer/sub/helper.py", "....", &files),
+            None
+        );
+        assert_eq!(
+            resolve_python_from_module("tests/test_rich.py", "typer", &files),
+            Some("typer".to_string())
+        );
+        let input = Input::fixture("python-v1", files);
+        let rule = rule("python.library_capabilities");
+        let model = super::super::model::source_model(&rule, &input).unwrap();
+        let observations = library_capabilities(&rule, &model, &input).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].location.path, "tests/test_rich.py");
+        assert_eq!(observations[0].location.line, 11);
+        assert_eq!(observations[0].measurements["failures"], 2);
     }
 
     #[test]

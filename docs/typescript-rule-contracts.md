@@ -110,7 +110,7 @@ Count primitive, non-boolean class fields (not `interface` declarations, which d
 
 <a id="typescript-port-conformance"></a>
 ### `typescript.port_conformance@2` — built in
-For classes declaring an authored interface in their `extends`/`implements` heritage clause (not type-parameter constraints or defaults), compare direct method names with that interface and count missing methods. A port name resolves to a same-file declaration, else to the single declaration of that name; an ambiguous name is not resolved. Match failures greater than `maximum_failures`; compiler and behavioral-test evidence remain optional stronger overrides.
+For classes declaring an authored interface in their `extends`/`implements` heritage clause (not type-parameter constraints or defaults), compare direct method names plus concrete methods inherited from authored superclasses with that interface's required methods and count missing methods. Optional interface method signatures (`afterLoad?(...): void`) are not required. A port name resolves to a same-file declaration, else to the single declaration of that name; an ambiguous name is not resolved. Match failures greater than `maximum_failures`; compiler and behavioral-test evidence remain optional stronger overrides.
 
 <a id="typescript-refused-bequest"></a>
 ### `typescript.refused_bequest@1` — built in
