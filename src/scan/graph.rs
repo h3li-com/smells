@@ -568,6 +568,12 @@ enum ResolutionStart {
     Resolved(Option<String>),
 }
 
+#[derive(Default)]
+struct ResolutionBudget {
+    visits: usize,
+    active_globs: BTreeSet<(String, Vec<String>)>,
+}
+
 impl Facts {
     pub(crate) fn owner(&self, ty: &Type, module: &str) -> Result<Option<String>, String> {
         match ty {
@@ -582,13 +588,14 @@ impl Facts {
                 0,
             ),
             // Traits own no impl blocks, so `impl dyn Trait` has no local
-            // owner, and `!` is a primitive.
+            // owner; `!` and `fn(...) -> R` are built-in types.
             Type::Array(_)
             | Type::Slice(_)
             | Type::Tuple(_)
             | Type::Reference(_)
             | Type::Ptr(_)
             | Type::TraitObject(_)
+            | Type::BareFn(_)
             | Type::Never(_) => Ok(None),
             _ => Err(format!(
                 "unsupported impl target in {module}: {}",
@@ -602,7 +609,7 @@ impl Facts {
         module: &str,
         depth: usize,
     ) -> Result<Option<String>, String> {
-        self.resolve_bounded(path, module, depth, &mut 0)
+        self.resolve_bounded(path, module, depth, &mut ResolutionBudget::default())
     }
 
     fn super_prefix(
@@ -620,12 +627,36 @@ impl Facts {
         Ok((prefix, consumed))
     }
 
+    fn resolve_bare_import(
+        &self,
+        imports: &BTreeMap<String, Vec<String>>,
+        path: &[String],
+        module: &str,
+        depth: usize,
+        budget: &mut ResolutionBudget,
+    ) -> Result<ResolutionStart, String> {
+        let first = &path[0];
+        match self.imported_name(imports, first, &path[1..], module, (depth, budget)) {
+            Ok(OwnerLookup::Resolved(owner)) => Ok(ResolutionStart::Resolved(owner)),
+            Ok(OwnerLookup::Missing) => Ok(ResolutionStart::Continue {
+                prefix: module.to_string(),
+                remaining: path.to_vec(),
+            }),
+            // A module import like `use crate::types::str;` shares a name with the
+            // built-in primitive `str`, which lives in the type namespace.
+            Err(_) if path.len() == 1 && is_rust_primitive(first) => {
+                Ok(ResolutionStart::Resolved(None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn resolution_start(
         &self,
         path: &[String],
         module: &str,
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<ResolutionStart, String> {
         let context = &self.modules[module];
         let first = path.first().ok_or("empty type path")?;
@@ -633,18 +664,7 @@ impl Facts {
             "crate" => (context.root.clone(), 1),
             "self" => (module.to_string(), 1),
             "super" => Self::super_prefix(path, module, &context.root)?,
-            _ => {
-                if let OwnerLookup::Resolved(owner) = self.imported_name(
-                    &context.imports,
-                    first,
-                    &path[1..],
-                    module,
-                    (depth, visits),
-                )? {
-                    return Ok(ResolutionStart::Resolved(owner));
-                }
-                (module.to_string(), 0)
-            }
+            _ => return self.resolve_bare_import(&context.imports, path, module, depth, budget),
         };
         Ok(ResolutionStart::Continue {
             prefix,
@@ -662,21 +682,21 @@ impl Facts {
         name: &str,
         rest: &[String],
         module: &str,
-        (depth, visits): (usize, &mut usize),
+        (depth, budget): (usize, &mut ResolutionBudget),
     ) -> Result<OwnerLookup, String> {
         let paths = imported_paths(imports, name);
-        let resolve = |path: &Vec<String>, visits: &mut usize| {
+        let resolve = |path: &Vec<String>, budget: &mut ResolutionBudget| {
             let mut next = path.clone();
             next.extend_from_slice(rest);
-            self.resolve_bounded(&next, module, depth + 1, visits)
+            self.resolve_bounded(&next, module, depth + 1, budget)
         };
         if let [path] = paths.as_slice() {
-            return resolve(path, visits).map(OwnerLookup::Resolved);
+            return resolve(path, budget).map(OwnerLookup::Resolved);
         }
         let mut owners = BTreeSet::new();
         let mut resolved = false;
         for path in &paths {
-            match resolve(path, visits) {
+            match resolve(path, budget) {
                 Ok(owner) => {
                     resolved = true;
                     owners.extend(owner);
@@ -721,14 +741,14 @@ impl Facts {
         &self,
         key: &str,
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<OwnerLookup, String> {
         let keys = self.variant_keys(key);
         if let Some(key) = keys.iter().find(|key| self.types.contains_key(*key)) {
             return Ok(OwnerLookup::Resolved(Some(key.clone())));
         }
         let Some((module, alias)) = keys.iter().find_map(|key| self.aliases.get(key)) else {
-            return self.first_load_owner(key, depth, visits);
+            return self.first_load_owner(key, depth, budget);
         };
         match alias {
             Type::Path(path) if path.qself.is_none() => self
@@ -741,7 +761,7 @@ impl Facts {
                         .collect::<Vec<_>>(),
                     module,
                     depth + 1,
-                    visits,
+                    budget,
                 )
                 .map(OwnerLookup::Resolved),
             _ => Ok(OwnerLookup::Resolved(None)),
@@ -754,14 +774,14 @@ impl Facts {
         &self,
         key: &str,
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<OwnerLookup, String> {
         let first = key.rsplit_once("::").and_then(|(module, name)| {
             let first = self.modules.get(module)?.repeated.as_ref()?;
             Some(format!("{first}::{name}"))
         });
         match first {
-            Some(first) => self.exact_owner(&first, depth, visits),
+            Some(first) => self.exact_owner(&first, depth, budget),
             None => Ok(OwnerLookup::Missing),
         }
     }
@@ -771,7 +791,7 @@ impl Facts {
         prefix: &str,
         remaining: &[String],
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<OwnerLookup, String> {
         let mut parent = prefix.to_string();
         for (index, part) in remaining.iter().enumerate() {
@@ -781,7 +801,7 @@ impl Facts {
                 };
                 let rest = &remaining[index + 1..];
                 if let OwnerLookup::Resolved(owner) =
-                    self.imported_name(&context.imports, part, rest, &variant, (depth, visits))?
+                    self.imported_name(&context.imports, part, rest, &variant, (depth, budget))?
                 {
                     return Ok(OwnerLookup::Resolved(owner));
                 }
@@ -791,6 +811,32 @@ impl Facts {
             }
         }
         Ok(OwnerLookup::Missing)
+    }
+
+    fn glob_candidates(
+        &self,
+        prefix: &str,
+        remaining: &[String],
+        unrooted: bool,
+        depth: usize,
+        budget: &mut ResolutionBudget,
+    ) -> Result<Vec<Option<String>>, String> {
+        let start = usize::from(remaining.len() > 1 && unrooted);
+        for split in (start..remaining.len()).rev() {
+            let parent = std::iter::once(prefix)
+                .chain(remaining[..split].iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("::");
+            let tail = &remaining[split..];
+            if tail.len() > 1 && self.modules.contains_key(&format!("{parent}::{}", tail[0])) {
+                break;
+            }
+            let candidates = self.glob_matches(&parent, tail, depth, budget)?;
+            if !candidates.is_empty() {
+                return Ok(candidates);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Resolves the path through the glob imports of the deepest named module
@@ -805,22 +851,18 @@ impl Facts {
         module: &str,
         original: &[String],
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<OwnerLookup, String> {
         if remaining.is_empty() {
             return Err("empty resolved type path".into());
         }
-        let mut candidates = Vec::new();
-        for split in (remaining.len().min(2) - 1..remaining.len()).rev() {
-            let parent = std::iter::once(prefix)
-                .chain(remaining[..split].iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("::");
-            candidates = self.glob_matches(&parent, &remaining[split..], depth, visits)?;
-            if !candidates.is_empty() {
-                break;
-            }
-        }
+        let candidates = self.glob_candidates(
+            prefix,
+            remaining,
+            original.len() == remaining.len(),
+            depth,
+            budget,
+        )?;
         let external = candidates.iter().any(Option::is_none);
         let mut matches: Vec<String> = candidates.into_iter().flatten().collect();
         matches.sort();
@@ -844,24 +886,34 @@ impl Facts {
         parent: &str,
         tail: &[String],
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<Vec<Option<String>>, String> {
         let mut matches = vec![];
         for variant in self.variant_keys(parent) {
             let Some(context) = self.modules.get(&variant) else {
                 continue;
             };
+            let key = (variant.clone(), tail.to_vec());
+            if !budget.active_globs.insert(key.clone()) {
+                continue;
+            }
+            let mut result = Ok(());
             for (name, import) in &context.imports {
-                if name.starts_with('*') {
-                    self.glob_match(
+                if name.starts_with('*')
+                    && let Err(error) = self.glob_match(
                         import,
                         tail,
                         (variant.as_str(), depth),
-                        visits,
+                        budget,
                         &mut matches,
-                    )?;
+                    )
+                {
+                    result = Err(error);
+                    break;
                 }
             }
+            budget.active_globs.remove(&key);
+            result?;
         }
         Ok(matches)
     }
@@ -872,12 +924,12 @@ impl Facts {
         import: &[String],
         tail: &[String],
         (parent, depth): (&str, usize),
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
         matches: &mut Vec<Option<String>>,
     ) -> Result<(), String> {
         let mut candidate = import.to_vec();
         candidate.extend_from_slice(tail);
-        match self.resolve_bounded(&candidate, parent, depth + 1, visits) {
+        match self.resolve_bounded(&candidate, parent, depth + 1, budget) {
             Ok(owner) => matches.push(owner),
             Err(error) if error.contains("cycle/budget") || error.starts_with("ambiguous") => {
                 return Err(error);
@@ -893,26 +945,7 @@ impl Facts {
         path: &[String],
         module: &str,
     ) -> Result<Option<String>, String> {
-        let primitive = matches!(
-            first,
-            "bool"
-                | "char"
-                | "str"
-                | "i8"
-                | "i16"
-                | "i32"
-                | "i64"
-                | "i128"
-                | "isize"
-                | "u8"
-                | "u16"
-                | "u32"
-                | "u64"
-                | "u128"
-                | "usize"
-                | "f32"
-                | "f64"
-        );
+        let primitive = is_rust_primitive(first);
         // The standard prelude names these without an import.
         let prelude =
             path.len() == 1 && matches!(first, "Box" | "Option" | "Result" | "String" | "Vec");
@@ -946,18 +979,18 @@ impl Facts {
         module: &str,
         original: &[String],
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<OwnerLookup, String> {
         let key = format!("{prefix}::{}", remaining.join("::"));
-        if let OwnerLookup::Resolved(owner) = self.exact_owner(&key, depth, visits)? {
+        if let OwnerLookup::Resolved(owner) = self.exact_owner(&key, depth, budget)? {
             return Ok(OwnerLookup::Resolved(owner));
         }
         if let OwnerLookup::Resolved(owner) =
-            self.imported_owner(prefix, remaining, depth, visits)?
+            self.imported_owner(prefix, remaining, depth, budget)?
         {
             return Ok(OwnerLookup::Resolved(owner));
         }
-        self.glob_owner(prefix, remaining, module, original, depth, visits)
+        self.glob_owner(prefix, remaining, module, original, depth, budget)
     }
 
     fn resolve_bounded(
@@ -965,21 +998,44 @@ impl Facts {
         path: &[String],
         module: &str,
         depth: usize,
-        visits: &mut usize,
+        budget: &mut ResolutionBudget,
     ) -> Result<Option<String>, String> {
-        consume_resolution_budget(depth, visits, module)?;
+        consume_resolution_budget(depth, &mut budget.visits, module)?;
         let first = path.first().ok_or("empty type path")?;
-        let (prefix, remaining) = match self.resolution_start(path, module, depth, visits)? {
+        let (prefix, remaining) = match self.resolution_start(path, module, depth, budget)? {
             ResolutionStart::Continue { prefix, remaining } => (prefix, remaining),
             ResolutionStart::Resolved(owner) => return Ok(owner),
         };
         if let OwnerLookup::Resolved(owner) =
-            self.resolved_owner(&prefix, &remaining, module, path, depth, visits)?
+            self.resolved_owner(&prefix, &remaining, module, path, depth, budget)?
         {
             return Ok(owner);
         }
         self.unresolved_owner(first, path, module)
     }
+}
+
+fn is_rust_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "str"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
 }
 
 fn parent_module(prefix: &str, source_root: &str, module: &str) -> Result<String, String> {
@@ -1593,14 +1649,14 @@ mod tests {
             slots: Vec::new(),
             aliases: BTreeMap::new(),
         };
-        let mut visits = 0;
+        let mut budget = super::ResolutionBudget::default();
 
         let error = facts
-            .resolve_bounded(&["Alias".into()], "crate", 63, &mut visits)
+            .resolve_bounded(&["Alias".into()], "crate", 63, &mut budget)
             .unwrap_err();
 
         assert!(error.contains("cycle/budget"));
-        assert_eq!(visits, 3);
+        assert_eq!(budget.visits, 3);
     }
 
     #[test]
@@ -1625,15 +1681,15 @@ mod tests {
                 ("crate".into(), syn::parse_quote!(Alias)),
             )]),
         };
-        let mut alias_visits = 0;
+        let mut alias_budget = super::ResolutionBudget::default();
         assert!(
             aliases
-                .exact_owner("crate::Alias", 63, &mut alias_visits)
+                .exact_owner("crate::Alias", 63, &mut alias_budget)
                 .err()
                 .unwrap()
                 .contains("cycle/budget")
         );
-        assert_eq!(alias_visits, 2);
+        assert_eq!(alias_budget.visits, 2);
 
         let imports = Facts {
             variants: BTreeMap::new(),
@@ -1649,15 +1705,15 @@ mod tests {
             slots: Vec::new(),
             aliases: BTreeMap::new(),
         };
-        let mut import_visits = 0;
+        let mut import_budget = super::ResolutionBudget::default();
         assert!(
             imports
-                .imported_owner("crate", &["Alias".into()], 63, &mut import_visits)
+                .imported_owner("crate", &["Alias".into()], 63, &mut import_budget)
                 .err()
                 .unwrap()
                 .contains("cycle/budget")
         );
-        assert_eq!(import_visits, 2);
+        assert_eq!(import_budget.visits, 2);
     }
 
     #[test]
@@ -1681,7 +1737,13 @@ mod tests {
         };
         let mut missing = Vec::new();
         empty
-            .glob_match(&[], &["Missing".into()], ("crate", 0), &mut 0, &mut missing)
+            .glob_match(
+                &[],
+                &["Missing".into()],
+                ("crate", 0),
+                &mut super::ResolutionBudget::default(),
+                &mut missing,
+            )
             .unwrap();
         assert!(missing.is_empty());
 
@@ -1696,20 +1758,20 @@ mod tests {
             slots: Vec::new(),
             aliases: BTreeMap::new(),
         };
-        let mut cyclic_visits = 0;
+        let mut cyclic_budget = super::ResolutionBudget::default();
         assert!(
             cyclic
                 .glob_match(
                     &[],
                     &["Alias".into()],
                     ("crate", 63),
-                    &mut cyclic_visits,
+                    &mut cyclic_budget,
                     &mut Vec::new()
                 )
                 .unwrap_err()
                 .contains("cycle/budget")
         );
-        assert_eq!(cyclic_visits, 2);
+        assert_eq!(cyclic_budget.visits, 2);
 
         let location = Location {
             path: "src/lib.rs".into(),
@@ -1748,7 +1810,7 @@ mod tests {
                     &[],
                     &["Thing".into()],
                     ("crate", 0),
-                    &mut 0,
+                    &mut super::ResolutionBudget::default(),
                     &mut Vec::new()
                 )
                 .unwrap_err()
@@ -2119,19 +2181,19 @@ mod tests {
             Some("crate::loom::imp::sync::Arc")
         );
         assert_eq!(resolve(&["crate", "loom", "sync", "Weak"]).unwrap(), None);
-        let mut visits = 0;
+        let mut budget = super::ResolutionBudget::default();
         assert_eq!(
             facts
                 .resolve_bounded(
                     &["loom".into(), "sync".into(), "Arc".into()],
                     "crate::loom::mocked",
                     0,
-                    &mut visits
+                    &mut budget
                 )
                 .unwrap(),
             None
         );
-        assert_eq!(visits, 1);
+        assert_eq!(budget.visits, 1);
         assert!(resolve(&["crate", "loom", "sync", "Missing"]).is_err());
     }
 
@@ -2269,5 +2331,158 @@ mod tests {
             "{message}"
         );
         assert!(message.ends_with(&format!(": {error}")), "{message}");
+    }
+
+    fn test_module(key: &str, imports: &[(&str, &[&str])]) -> (String, Module) {
+        (
+            key.into(),
+            Module {
+                key: key.into(),
+                root: "crate".into(),
+                path: "src/lib.rs".into(),
+                items: Vec::new(),
+                imports: imports
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), v.iter().map(|s| (*s).into()).collect()))
+                    .collect(),
+                test: false,
+                repeated: None,
+            },
+        )
+    }
+
+    fn test_facts(modules: Vec<(String, Module)>, types: &[&str]) -> Facts {
+        let empty = || TypeFacts {
+            location: Location {
+                path: "src/lib.rs".into(),
+                line: 1,
+                column: 1,
+            },
+            fields: Vec::new(),
+            field_count: 0,
+            is_enum: false,
+            test: false,
+            variants: BTreeSet::new(),
+            functions: Vec::new(),
+        };
+        Facts {
+            variants: BTreeMap::new(),
+            modules: modules.into_iter().collect(),
+            types: types.iter().map(|t| ((*t).into(), empty())).collect(),
+            functions: Vec::new(),
+            slots: Vec::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn bare_fn_primitive_module_shadow_and_rooted_glob_owners_resolve_cleanly() {
+        let facts = test_facts(
+            vec![
+                test_module(
+                    "crate",
+                    &[
+                        ("*0", &["sqlx_core", "driver_prelude"]),
+                        ("*1", &["self", "inner"]),
+                    ],
+                ),
+                test_module("crate::copy", &[]),
+                test_module("crate::inner", &[]),
+                test_module("crate::inner::sub", &[]),
+                test_module("crate::types", &[]),
+                test_module(
+                    "crate::types::str",
+                    &[
+                        ("str", &["crate", "types", "str"]),
+                        ("other", &["crate", "types", "other"]),
+                    ],
+                ),
+                test_module("crate::types::other", &[]),
+            ],
+            &["crate::inner::sub::Local"],
+        );
+        let bare_fn: syn::Type = syn::parse_str("fn(i32) -> bool").unwrap();
+        assert_eq!(facts.owner(&bare_fn, "crate").unwrap(), None);
+
+        let resolve = |parts: &[&str], module: &str| {
+            facts.resolve(
+                &parts.iter().map(|s| (*s).into()).collect::<Vec<_>>(),
+                module,
+                0,
+            )
+        };
+        assert_eq!(resolve(&["str"], "crate::types::str").unwrap(), None);
+        assert!(resolve(&["str", "Missing"], "crate::types::str").is_err());
+        assert!(resolve(&["other"], "crate::types::str").is_err());
+        assert_eq!(
+            resolve(&["crate", "pool", "Pool"], "crate::copy").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve(&["crate", "sub", "Local"], "crate::copy")
+                .unwrap()
+                .as_deref(),
+            Some("crate::inner::sub::Local")
+        );
+        assert!(resolve(&["crate", "inner", "missing", "Pool"], "crate::copy").is_err());
+
+        // A single-segment type name still resolves through a glob even when a
+        // submodule shares its spelling (types and modules occupy separate namespaces).
+        let same_name = test_facts(
+            vec![
+                test_module("crate", &[("*0", &["self", "inner"])]),
+                test_module("crate::inner", &[]),
+                test_module("crate::item", &[]),
+            ],
+            &["crate::inner::item"],
+        );
+        assert_eq!(
+            same_name
+                .resolve(&["crate".into(), "item".into()], "crate", 0)
+                .unwrap()
+                .as_deref(),
+            Some("crate::inner::item")
+        );
+    }
+
+    #[test]
+    fn glob_reexports_break_cycles_when_reexported_child_imports_back_from_parent() {
+        let facts = test_facts(
+            vec![
+                test_module("crate", &[("*0", &["alias"]), ("*1", &["pipeline"])]),
+                test_module(
+                    "crate::alias",
+                    &[("PipelineData", &["crate", "PipelineData"])],
+                ),
+                test_module("crate::pipeline", &[]),
+            ],
+            &["crate::pipeline::PipelineData"],
+        );
+        assert_eq!(
+            facts
+                .resolve(&["PipelineData".into()], "crate::alias", 0)
+                .unwrap()
+                .as_deref(),
+            Some("crate::pipeline::PipelineData")
+        );
+
+        let nested_glob = test_facts(
+            vec![
+                test_module("crate", &[]),
+                test_module("crate::harness", &[("*0", &["crate", "harness", "deps"])]),
+                test_module("crate::harness::deps", &[]),
+                test_module(
+                    "crate::harness::test",
+                    &[("*0", &["crate", "harness", "deps"])],
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            nested_glob
+                .resolve(&["Result".into()], "crate::harness::test", 0)
+                .unwrap(),
+            None
+        );
     }
 }

@@ -96,6 +96,13 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
     inside `template_literal_type`, and bare `&` characters in JSX attribute strings.
   - Speed up `unused_code` scanning across large corpora with a single parallel
     word-token count pass and parallelize Rust source-model extraction with Rayon.
+  - Rust module graph and item extraction now resolve bare function-pointer `impl`
+    targets (`impl Trait for fn(...) -> R`), keep built-in primitives (`str`, etc.)
+    from being shadowed by same-named module imports (`use crate::types::str;`),
+    resolve rooted `crate::` paths through crate-root glob re-exports without
+    looping on cyclic or nested submodule globs, and accept attributed bodyless
+    `static` declarations (`#[linkme::distributed_slice] pub static ...;`) while
+    keeping other `Item::Verbatim` syntax fail-closed.
 
 ## 0.7.0 - 2026-11-23
 
