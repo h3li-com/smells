@@ -11,10 +11,11 @@ use crate::{
     report::Location,
     similarity::{SimilarPair, exact_jaccard_pairs},
 };
+use rayon::prelude::*;
 use regex::Regex;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::OnceLock,
 };
 use tree_sitter::Node;
@@ -285,7 +286,7 @@ fn case_labels(dispatch: Node<'_>, source: &str, language: &str) -> Vec<String> 
                     .map(|pattern| compact_label(pattern, source))
                     .collect::<Vec<_>>()
                     .join(",");
-                Some(label)
+                (label != "_").then_some(label)
             }
             _ => None,
         })
@@ -841,7 +842,38 @@ fn gcd(mut left: u128, mut right: u128) -> u128 {
     left
 }
 
-fn corpus_occurrences(model: &SourceModel, name: &str) -> usize {
+fn word_identifier(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Counts occurrences of every maximal word-character token across `model.code_by_path`
+/// in one parallel linear pass, avoiding an O(symbols * files) regex scan per private item.
+fn corpus_word_counts(model: &SourceModel) -> HashMap<&str, usize> {
+    let sources = model.code_by_path.values().collect::<Vec<_>>();
+    sources
+        .par_iter()
+        .map(|source| {
+            let mut local = HashMap::<&str, usize>::new();
+            for token in source
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|token| !token.is_empty())
+            {
+                *local.entry(token).or_default() += 1;
+            }
+            local
+        })
+        .reduce(HashMap::new, |mut acc, local| {
+            for (token, count) in local {
+                *acc.entry(token).or_default() += count;
+            }
+            acc
+        })
+}
+
+fn corpus_occurrences(model: &SourceModel, counts: &HashMap<&str, usize>, name: &str) -> usize {
+    if word_identifier(name) {
+        return counts.get(name).copied().unwrap_or(0);
+    }
     let expression = Regex::new(&format!(r"\b{}\b", regex::escape(name)))
         .expect("escaped identifier expression");
     model
@@ -853,11 +885,16 @@ fn corpus_occurrences(model: &SourceModel, name: &str) -> usize {
 
 /// A private declaration is unused when nothing reaches it: no second corpus
 /// occurrence, no attribute path naming it, and no harness invoking it.
-fn unreferenced(model: &SourceModel, private: bool, name: &str) -> bool {
+fn unreferenced(
+    model: &SourceModel,
+    counts: &HashMap<&str, usize>,
+    private: bool,
+    name: &str,
+) -> bool {
     private
         && !name.starts_with("__")
         && !model.attribute_references.contains(name)
-        && corpus_occurrences(model, name) == 1
+        && corpus_occurrences(model, counts, name) == 1
 }
 
 fn python_path(path: &str) -> bool {
@@ -909,18 +946,19 @@ fn python_external_override_methods(model: &SourceModel) -> BTreeSet<&str> {
 }
 
 pub(super) fn unused_code(model: &SourceModel) -> Vec<Observation> {
+    let counts = corpus_word_counts(model);
     let external_overrides = python_external_override_methods(model);
     let functions = model
         .functions
         .iter()
         .filter(|function| !function.entry_point)
         .filter(|function| !external_overrides.contains(function.symbol.as_str()))
-        .filter(|function| unreferenced(model, function.private, &function.name))
+        .filter(|function| unreferenced(model, &counts, function.private, &function.name))
         .map(|function| (&function.location, &function.symbol, function.scope));
     let classes = model
         .classes
         .iter()
-        .filter(|class| unreferenced(model, class.private, &class.name))
+        .filter(|class| unreferenced(model, &counts, class.private, &class.name))
         .map(|class| (&class.location, &class.symbol, class.scope));
     // Test declarations group apart from production ones, so a file that mixes both
     // (an inline `#[cfg(test)]` module) keeps a blocking production finding.
@@ -1691,5 +1729,81 @@ mod tests {
         assert_eq!(covered_crap(4, 1, 3), Some((236, 27)));
         assert_eq!(covered_crap(u64::MAX, 0, u64::MAX), None);
         assert_eq!(gcd(12, 18), 6);
+    }
+
+    #[test]
+    fn python_match_wildcard_is_omitted_so_match_groups_with_if_elif_ladders() {
+        let source = concat!(
+            "def first(carrier):\n",
+            "    match carrier:\n",
+            "        case 'ups': return 1\n",
+            "        case 'fedex': return 2\n",
+            "        case 'dhl': return 3\n",
+            "        case 'usps': return 4\n",
+            "        case _: return 0\n",
+            "\n",
+            "def second(carrier):\n",
+            "    if carrier == 'ups': return 10\n",
+            "    elif carrier == 'fedex': return 20\n",
+            "    elif carrier == 'dhl': return 30\n",
+            "    elif carrier == 'usps': return 40\n",
+            "    else: return 0\n",
+            "\n",
+            "def third(carrier):\n",
+            "    match carrier:\n",
+            "        case 'ups': return 100\n",
+            "        case 'fedex': return 200\n",
+            "        case 'dhl': return 300\n",
+            "        case 'usps': return 400\n",
+            "        case _: return 0\n",
+        );
+        let input = portable_input("python-v1", &[("src/ship.py", source)]);
+        let rule = portable_rule("python.repeated_dispatch", &[]);
+        let observations = portable_observations(repeated_dispatch, &rule, &input);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].measurements["sites"], 3);
+        assert_eq!(observations[0].measurements["arms_per_site"], 4);
+    }
+
+    #[test]
+    fn unused_code_counts_word_tokens_and_falls_back_for_non_word_identifiers() {
+        let mut word_dead = function("_only_once", Some("{}"));
+        word_dead.private = true;
+        let mut dollar_dead = function("foo$only", Some("{}"));
+        dollar_dead.private = true;
+        let mut dollar_used = function("foo$used", Some("{}"));
+        dollar_used.private = true;
+        let model = SourceModel {
+            functions: vec![word_dead, dollar_dead, dollar_used],
+            code_by_path: BTreeMap::from([
+                (
+                    "src/a.ts".into(),
+                    Arc::from("function _only_once() {}\nfunction foo$only() {}\n") as Arc<str>,
+                ),
+                (
+                    "src/b.ts".into(),
+                    Arc::from("function foo$used() {}\nconst x = foo$used();\n") as Arc<str>,
+                ),
+            ]),
+            ..SourceModel::default()
+        };
+        assert!(word_identifier("_only_once"));
+        assert!(!word_identifier(""));
+        assert!(!word_identifier("foo$only"));
+
+        let counts = corpus_word_counts(&model);
+        assert_eq!(counts.get("_only_once").copied(), Some(1));
+        assert_eq!(counts.get("function").copied(), Some(3));
+        assert_eq!(corpus_occurrences(&model, &counts, "_only_once"), 1);
+        assert_eq!(corpus_occurrences(&model, &counts, "absent"), 0);
+        assert_eq!(corpus_occurrences(&model, &counts, "foo$only"), 1);
+        assert_eq!(corpus_occurrences(&model, &counts, "foo$used"), 2);
+
+        let unused = unused_code(&model);
+        assert_eq!(unused.len(), 1);
+        assert_eq!(
+            unused[0].evidence["symbols"],
+            json!(["src/domain.rs::_only_once", "src/domain.rs::foo$only"])
+        );
     }
 }

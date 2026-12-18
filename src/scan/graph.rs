@@ -128,6 +128,11 @@ fn mentions_path(tokens: proc_macro2::TokenStream) -> bool {
     })
 }
 
+fn module_file_stem(ident: &syn::Ident) -> String {
+    let name = ident.to_string();
+    name.strip_prefix("r#").unwrap_or(&name).to_string()
+}
+
 fn inline_base(item: &ItemMod, base: &Path, attribute_base: &Path) -> Result<PathBuf, String> {
     let paths = path_attributes(item)?;
     if !paths.conditional.is_empty() {
@@ -135,7 +140,7 @@ fn inline_base(item: &ItemMod, base: &Path, attribute_base: &Path) -> Result<Pat
     }
     let next = match paths.plain {
         Some(path) => attribute_base.join(path),
-        None => base.join(item.ident.to_string()),
+        None => base.join(module_file_stem(&item.ident)),
     };
     Ok(PathBuf::from(clean_path(&next)?))
 }
@@ -161,7 +166,7 @@ fn module_files(
     if paths.plain.is_some() {
         return Ok(files);
     }
-    let name = item.ident.to_string();
+    let name = module_file_stem(&item.ident);
     match conventional_module_file(&name, base, sources)? {
         Some(path) => push_unique(&mut files, path),
         None if !files.is_empty() => {}
@@ -2215,6 +2220,42 @@ mod tests {
         assert!(test("crate::tests"));
         assert!(test("crate::tests::inner"));
         assert!(!test("crate::live"));
+    }
+
+    #[test]
+    fn raw_identifier_modules_strip_r_hash_for_file_paths() {
+        let mut parsed = BTreeMap::new();
+        parsed.insert(
+            "src/type.rs".to_string(),
+            syn::parse_file("pub struct Kind;").unwrap(),
+        );
+        parsed.insert(
+            "src/box/inner.rs".to_string(),
+            syn::parse_file("pub fn value() {}").unwrap(),
+        );
+        let mut result = BTreeMap::new();
+        let mut variants = BTreeMap::new();
+        let mut walker = ModuleWalker {
+            root: "crate",
+            sources: sources(&parsed),
+            stack: Vec::new(),
+            result: &mut result,
+            variants: &mut variants,
+            test: false,
+            repeated: None,
+        };
+        let file = syn::parse_file("mod r#type; mod r#box { mod inner; }").unwrap();
+        walker
+            .visit(
+                "src/lib.rs",
+                "crate",
+                &file.items,
+                Path::new("src"),
+                Path::new("src"),
+            )
+            .unwrap();
+        assert_eq!(result["crate::r#type"].path, "src/type.rs");
+        assert_eq!(result["crate::r#box::inner"].path, "src/box/inner.rs");
     }
 
     #[test]

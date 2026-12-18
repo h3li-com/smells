@@ -249,27 +249,69 @@ fn declared_bases(class: &ClassFact) -> Vec<&str> {
         .collect()
 }
 
-/// Names a file imports from the standard library (`use std::task::{Context, Wake}`).
-#[derive(Default)]
-struct StandardImports(BTreeSet<String>);
+/// Crate roots authored inside the scanned Rust repository: `crate`, `self`, `super`,
+/// and each crate directory immediately enclosing a `src` directory (with `-` normalized
+/// to `_`), so nested module filenames like `config/reedline.rs` do not shadow external
+/// crates such as `use reedline::Completer`.
+fn authored_rust_roots(files: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut roots = BTreeSet::from(["crate".to_string(), "self".to_string(), "super".to_string()]);
+    for path in files.keys().map(Path::new) {
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let components = path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for window in components.windows(2) {
+            if window[1] == "src" {
+                roots.insert(window[0].replace('-', "_"));
+            }
+        }
+    }
+    roots
+}
 
-impl StandardImports {
-    fn collect(&mut self, tree: &syn::UseTree, standard: bool) {
+/// Names a file imports from the standard library or an external crate
+/// (`use std::task::{Context, Wake}`, `use reedline::Completer`).
+struct ExternalImports<'roots> {
+    authored_roots: &'roots BTreeSet<String>,
+    names: BTreeSet<String>,
+}
+
+impl<'roots> ExternalImports<'roots> {
+    fn new(authored_roots: &'roots BTreeSet<String>) -> Self {
+        Self {
+            authored_roots,
+            names: BTreeSet::new(),
+        }
+    }
+
+    fn is_external_root(&self, root: &str) -> bool {
+        matches!(root, "std" | "core" | "alloc") || !self.authored_roots.contains(root)
+    }
+
+    fn collect(&mut self, tree: &syn::UseTree, external: Option<bool>) {
         match tree {
             syn::UseTree::Path(path) => {
-                let root =
-                    standard || matches!(path.ident.to_string().as_str(), "std" | "core" | "alloc");
-                self.collect(&path.tree, root);
+                let is_external = external.unwrap_or_else(|| {
+                    let root = path.ident.to_string();
+                    self.is_external_root(&root)
+                });
+                self.collect(&path.tree, Some(is_external));
             }
-            syn::UseTree::Name(name) if standard => {
-                self.0.insert(name.ident.to_string());
+            syn::UseTree::Name(name) if external == Some(true) => {
+                self.names.insert(name.ident.to_string());
             }
-            syn::UseTree::Rename(rename) if standard => {
-                self.0.insert(rename.rename.to_string());
+            syn::UseTree::Rename(rename) if external == Some(true) => {
+                self.names.insert(rename.rename.to_string());
             }
             syn::UseTree::Group(group) => {
                 for item in &group.items {
-                    self.collect(item, standard);
+                    self.collect(item, external);
                 }
             }
             _ => {}
@@ -277,9 +319,9 @@ impl StandardImports {
     }
 }
 
-impl<'ast> Visit<'ast> for StandardImports {
+impl<'ast> Visit<'ast> for ExternalImports<'_> {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        self.collect(&item.tree, false);
+        self.collect(&item.tree, None);
     }
 }
 
@@ -288,14 +330,15 @@ struct MacroImplementations(BTreeSet<(String, String, String)>, String, BTreeSet
 
 impl MacroImplementations {
     /// An item macro hides generated methods; a bare trait name the file imports
-    /// from the standard library is not the authored trait of the same name.
+    /// from the standard library or an external crate is not the authored trait of
+    /// the same name.
     fn unknown(&self, implementation: &syn::ItemImpl, trait_path: &syn::Path) -> bool {
-        let standard = trait_path.segments.len() == 1
+        let external = trait_path.segments.len() == 1
             && trait_path
                 .segments
                 .last()
                 .is_some_and(|segment| self.2.contains(&segment.ident.to_string()));
-        standard
+        external
             || implementation
                 .items
                 .iter()
@@ -325,13 +368,14 @@ impl<'ast> Visit<'ast> for MacroImplementations {
 
 /// Rust trait implementations whose bodies hold item-position macro invocations
 /// (`forward_to_deserialize_any!`) or whose bare trait name is imported from the
-/// standard library, keyed by path, implementing type, and trait. Generated methods
-/// are invisible to source shape and std traits are not the authored port, so
-/// omissions are unknown.
+/// standard library or an external crate, keyed by path, implementing type, and trait.
+/// Generated methods are invisible to source shape and external traits are not the
+/// authored port, so omissions are unknown.
 fn rust_macro_implementations(
     model: &SourceModel,
     input: &Input,
 ) -> Result<BTreeSet<(String, String, String)>, String> {
+    let authored_roots = authored_rust_roots(&input.files);
     let paths = model
         .classes
         .iter()
@@ -345,10 +389,10 @@ fn rust_macro_implementations(
         };
         let file = syn::parse_file(source)
             .map_err(|error| crate::scan::parse_error_message(path, &error))?;
-        let mut imports = StandardImports::default();
+        let mut imports = ExternalImports::new(&authored_roots);
         imports.visit_file(&file);
         visitor.1 = path.to_string();
-        visitor.2 = imports.0;
+        visitor.2 = imports.names;
         visitor.visit_file(&file);
     }
     Ok(visitor.0)
@@ -1003,7 +1047,7 @@ fn workaround_expression() -> &'static Regex {
     static WORKAROUND: OnceLock<Regex> = OnceLock::new();
     WORKAROUND.get_or_init(|| {
         Regex::new(
-            r"(?m)(?:\b[A-Za-z_$][A-Za-z0-9_$]*\.prototype\.[A-Za-z_$][A-Za-z0-9_$]*\s*=(?:[^=]|$)|\bsetattr\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*,|\b[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){2,}\s*=(?:[^=]|$))",
+            r"(?m)(?:(?:\b[A-Za-z_$][A-Za-z0-9_$]*|\([^)\n]+\))\.prototype\.[A-Za-z_$][A-Za-z0-9_$]*\s*=(?:[^=]|$)|\bsetattr\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*,|\b[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){2,}\s*=(?:[^=]|$))",
         )
         .expect("valid library workaround expression")
     })
@@ -1899,16 +1943,34 @@ mod tests {
     }
 
     #[test]
-    fn standard_imports_keep_names_under_std_roots_only() {
+    fn external_imports_skip_authored_roots_and_keep_std_and_third_party_crates() {
+        let files = BTreeMap::from([
+            (
+                "crates/nu-cli/src/completions/base.rs".into(),
+                String::new(),
+            ),
+            ("crates/nu-protocol/src/lib.rs".into(), String::new()),
+            (
+                "crates/nu-protocol/src/config/reedline.rs".into(),
+                String::new(),
+            ),
+            ("crates/docs/src/readme.md".into(), String::new()),
+            ("crates/alloc/src/lib.rs".into(), String::new()),
+        ]);
+        let roots = authored_rust_roots(&files);
+        assert!(roots.contains("nu_cli"));
+        assert!(roots.contains("nu_protocol"));
+        assert!(!roots.contains("reedline"));
+        assert!(!roots.contains("docs"));
         let file = syn::parse_file(
-            "use crate::io::{Read, Write as Out};\nuse std::fmt::{Display, Write as W};\nuse core::Wake;\n",
+            "use crate::io::{Read, Write as Out};\nuse nu_protocol::Engine;\nuse std::fmt::{Display, Write as W};\nuse core::Wake;\nuse alloc::sync::Arc;\nuse reedline::{Completer, Menu as M};\n",
         )
         .unwrap();
-        let mut imports = StandardImports::default();
+        let mut imports = ExternalImports::new(&roots);
         imports.visit_file(&file);
         assert_eq!(
-            imports.0.into_iter().collect::<Vec<_>>(),
-            ["Display", "W", "Wake"]
+            imports.names.into_iter().collect::<Vec<_>>(),
+            ["Arc", "Completer", "Display", "M", "W", "Wake"]
         );
     }
 
@@ -2740,5 +2802,24 @@ impl Wake for LocalWaker { fn wake(self) {} }
         });
 
         assert!(observations.is_empty());
+    }
+
+    #[test]
+    fn typescript_library_capabilities_detects_cast_prototype_patches() {
+        let source = concat!(
+            "export function patch() {\n",
+            "  (Array as any).prototype.firstItem = function () { return this[0]; };\n",
+            "}\n",
+        );
+        let input = Input::fixture(
+            "typescript-v1",
+            BTreeMap::from([("src/patch.ts".to_string(), source.to_string())]),
+        );
+        let rule = rule("typescript.library_capabilities");
+        let model = super::super::model::source_model(&rule, &input).unwrap();
+        let observations = library_capabilities(&rule, &model, &input).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].measurements["failures"], 1);
+        assert_eq!(observations[0].location.line, 2);
     }
 }

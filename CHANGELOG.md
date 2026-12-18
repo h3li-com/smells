@@ -72,6 +72,30 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
     subclasses of external base classes (`class TextWrapper(textwrap.TextWrapper)`).
   - `python.library_capabilities` excludes module attribute writes targeting an
     imported module of the project itself (`typer.main.HAS_RICH = False`).
+- Fix heavy-repository stress blockers, performance bottlenecks, and All-23-Smells
+  calibration gaps (`clap`, `sqlx`, `nushell`, `pytest`, `django-rest-framework`,
+  `sqlalchemy`, `vue`, `react-router`, `drizzle-orm`, and adversarial all-23 corpora):
+  - Rust module graph resolution strips `r#` raw-identifier prefixes when resolving
+    out-of-line module files (`mod r#type;` -> `type.rs` / `type/mod.rs`).
+  - `rust.port_conformance` excludes bare trait names imported from external crates
+    in addition to `std`, `core`, and `alloc`, identifying authored crate roots from
+    workspace directories enclosing `src/`.
+  - `rust.unused_code` recognizes `#[apply(...)]` (`rstest_reuse`) as a test harness
+    entry point, and `python.unused_code` recognizes SQLAlchemy `@event.listens_for`
+    and `@compiles` framework decorators.
+  - `python.unused_code` no longer misclassifies public Python functions whose first
+    body comment contains the word `"private "` as private dead code; `private`
+    accessibility checks now inspect the TypeScript `accessibility_modifier` AST node.
+  - `python.repeated_dispatch` excludes Python's wildcard `case _:` from label sets so
+    a `match` statement with a fallback arm groups with an `if`/`elif` ladder over the
+    same labels.
+  - `typescript.library_capabilities` detects prototype patches through parenthesized
+    type casts such as `(Array as any).prototype.firstItem = ...`.
+  - TypeScript parser compatibility handles contextual `using` identifiers, newline-
+    separated `in*` interface/type properties (`in?:`, `in2?:`), escaped backticks
+    inside `template_literal_type`, and bare `&` characters in JSX attribute strings.
+  - Speed up `unused_code` scanning across large corpora with a single parallel
+    word-token count pass and parallelize Rust source-model extraction with Rayon.
 
 ## 0.7.0 - 2026-11-23
 
