@@ -230,6 +230,13 @@ fn trait_declaration(module: &Module, item: &ItemTrait, policy: &Policy, report:
     );
 }
 
+/// An attributed bodyless `static` declaration (such as `#[linkme::distributed_slice]
+/// pub static TESTS: [Test];`) parses as `Item::Verbatim` in `syn` because standard
+/// Rust statics require an initializer; it defines no type, trait, or function.
+fn attributed_bodyless_static(tokens: &proc_macro2::TokenStream) -> bool {
+    syn::parse2::<syn::ForeignItemStatic>(tokens.clone()).is_ok_and(|item| !item.attrs.is_empty())
+}
+
 fn declaration(
     facts: &mut Facts,
     module: &Module,
@@ -242,6 +249,7 @@ fn declaration(
         Item::Enum(item) => enum_declaration(facts, module, item, policy, report),
         Item::Type(item) => type_alias(facts, module, item),
         Item::Trait(item) => trait_declaration(module, item, policy, report),
+        Item::Verbatim(tokens) if attributed_bodyless_static(tokens) => {}
         Item::Verbatim(_) => return Err(format!("unsupported item syntax in {}", module.path)),
         _ => {}
     }
@@ -686,11 +694,36 @@ mod tests {
             repeated: None,
         };
         let unsupported = syn::Item::Verbatim("unsupported syntax".parse().unwrap());
+        let unattributed_static = syn::Item::Verbatim("pub static TESTS: [u8];".parse().unwrap());
+        let distributed_slice = syn::Item::Verbatim(
+            "#[linkme::distributed_slice] pub static TESTS: [u8];"
+                .parse()
+                .unwrap(),
+        );
 
         assert_eq!(
             declaration(&mut facts, &module, &unsupported, &policy, &mut report).unwrap_err(),
             "unsupported item syntax in src/lib.rs"
         );
+        assert_eq!(
+            declaration(
+                &mut facts,
+                &module,
+                &unattributed_static,
+                &policy,
+                &mut report
+            )
+            .unwrap_err(),
+            "unsupported item syntax in src/lib.rs"
+        );
+        declaration(
+            &mut facts,
+            &module,
+            &distributed_slice,
+            &policy,
+            &mut report,
+        )
+        .unwrap();
     }
 
     #[test]
