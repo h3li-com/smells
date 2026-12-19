@@ -4413,3 +4413,121 @@ fn coverage_replaces_estimated_crap_and_rejects_stale_artifacts() {
             .contains("cannot read coverage")
     );
 }
+
+#[test]
+fn init_sets_up_policy_gitignore_hook_and_doctor_reports_burn_rate_and_categories() {
+    let workspace = Workspace::new("pub fn clean() -> u8 { 1 }\nfn dead_helper() -> u8 { 2 }\n");
+    fs::remove_file(workspace.path.join("quality-policy.json")).unwrap();
+    workspace.source(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    init_git_repo(&workspace.path);
+
+    // First commit contains a blocking Dead Code smell (created before hook, or bypassing it).
+    git_stage_and_commit(&workspace.path, "initial with dead code");
+
+    let init_output = workspace.command(&["init", "--hook"]);
+    assert_eq!(init_output.status.code(), Some(0), "{init_output:?}");
+    let init_stdout = String::from_utf8(init_output.stdout).unwrap();
+    assert!(
+        init_stdout.contains("smells init (rust-v1)"),
+        "{init_stdout}"
+    );
+    assert!(init_stdout.contains("✓ policy"), "{init_stdout}");
+    assert!(init_stdout.contains("✓ gitignore"), "{init_stdout}");
+    assert!(init_stdout.contains("✓ hook"), "{init_stdout}");
+
+    let check_blocked = workspace.command(&["check"]);
+    assert_eq!(check_blocked.status.code(), Some(1), "{check_blocked:?}");
+    let check_stdout = String::from_utf8(check_blocked.stdout).unwrap();
+    assert!(
+        check_stdout.contains("Blocked: 1 blocking smell(s) found"),
+        "{check_stdout}"
+    );
+    assert!(
+        check_stdout.contains("— Dead Code (`unused-private-declarations`: "),
+        "{check_stdout}"
+    );
+    // Finding log remains 100% lossless for coding agents.
+    let log = fs::read_to_string(workspace.path.join("smells-findings.log")).unwrap();
+    assert!(log.contains("Issue Index"), "{log}");
+    assert!(log.contains("Evidence: {"), "{log}");
+    assert!(log.contains("Agent requirement:"), "{log}");
+
+    // Second commit removes dead code and runs the installed pre-commit hook with the built binary.
+    workspace.source("src/lib.rs", "pub fn clean() -> u8 { 1 }\n");
+    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_smells"))
+        .parent()
+        .unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    workspace.git(&["add", "-A"]);
+    let commit = Command::new("git")
+        .args(["commit", "-q", "-m", "remove dead helper"])
+        .current_dir(&workspace.path)
+        .env("PATH", &path_env)
+        .env("SMELLS_NO_PROMPT", "1")
+        .output()
+        .unwrap();
+    assert!(commit.status.success(), "{commit:?}");
+
+    let (code, data) = doctor(&workspace, &[]);
+    assert_eq!(code, Some(0), "{data}");
+    assert_eq!(doctor_check(&data, "policy")["status"], "ok");
+    assert_eq!(doctor_check(&data, "gitignore")["status"], "ok");
+    assert_eq!(doctor_check(&data, "pre_commit_hook")["status"], "ok");
+    assert_eq!(data["burndown"]["base_ref"], "HEAD~1");
+    assert_eq!(data["burndown"]["historical_checkpoint"], true);
+    assert_eq!(data["burndown"]["commits_elapsed"], 1);
+    assert_eq!(data["burndown"]["blocking_delta"], -1);
+    assert_eq!(data["burndown"]["trend"], "Improving");
+    assert!(
+        !data["diagnostics"]["categories"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{data}"
+    );
+
+    let table = workspace.command(&["doctor"]);
+    assert_eq!(table.status.code(), Some(0));
+    let table_stdout = String::from_utf8(table.stdout).unwrap();
+    assert!(table_stdout.contains("Score formula:"), "{table_stdout}");
+    assert!(
+        table_stdout.contains("By Category (applicable smells)"),
+        "{table_stdout}"
+    );
+    assert!(table_stdout.contains("OO Abusers"), "{table_stdout}");
+    assert!(table_stdout.contains("Change Preventers"), "{table_stdout}");
+    let total_category_smells: u64 = data["diagnostics"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["total_smells"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total_category_smells, 21, "{data}");
+    assert!(
+        table_stdout.contains("All applicable smells are clean."),
+        "{table_stdout}"
+    );
+    assert!(
+        table_stdout.contains("Trend: Improving · -1 blockers, +0 review across 1 commit"),
+        "{table_stdout}"
+    );
+
+    // Per-subcommand help prints command-specific documentation.
+    for (args, expected) in [
+        (&["init", "--help"][..], "smells init [--path DIR]"),
+        (&["doctor", "--help"][..], "smells doctor [--path DIR]"),
+        (&["check", "--help"][..], "smells check [--path DIR"),
+    ] {
+        let help = workspace.command(args);
+        assert_eq!(help.status.code(), Some(0));
+        let help_stdout = String::from_utf8(help.stdout).unwrap();
+        assert!(help_stdout.contains(expected), "{args:?}: {help_stdout}");
+    }
+}

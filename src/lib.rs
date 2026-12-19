@@ -11,6 +11,7 @@ mod coverage;
 mod doctor;
 mod evidence;
 mod evidence_evaluators;
+mod init;
 mod input;
 mod metrics;
 mod migration;

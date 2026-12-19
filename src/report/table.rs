@@ -420,8 +420,9 @@ pub(super) fn ratchet_summary_note(
     )
 }
 
-/// The first `limit` errors and blocking findings as Issue Index lines without the
-/// detail pointer, so a short terminal summary names what to fix first.
+/// The first `limit` errors and blocking findings formatted for a short terminal
+/// summary, keeping the Issue Index prefix while adding the human smell name,
+/// symbol, and observed vs. threshold so a developer sees what failed at a glance.
 pub(super) fn top_issues(report: &Report, limit: usize) -> Vec<String> {
     finding_log_targets(report)
         .into_iter()
@@ -432,8 +433,29 @@ pub(super) fn top_issues(report: &Report, limit: usize) -> Vec<String> {
             )
         })
         .take(limit)
-        .map(index_line)
+        .map(summary_issue_line)
         .collect()
+}
+
+fn short_symbol(symbol: &str) -> &str {
+    symbol.rsplit("::").next().unwrap_or(symbol)
+}
+
+fn summary_issue_line(target: FindingLogTarget<'_>) -> String {
+    let base = index_line(target);
+    match target {
+        FindingLogTarget::Error(_, error) => format!("{base} — {}", error.message),
+        FindingLogTarget::Finding(finding, _) => {
+            let symbol = short_symbol(&finding.symbol);
+            let observed = super::human_value(&finding.evaluation.observed);
+            let threshold = super::human_value(&finding.evaluation.threshold);
+            let metric = finding.evaluation.metric.replace('_', " ");
+            format!(
+                "{base} — {} (`{symbol}`: {metric} {observed}, matches {} {threshold})",
+                finding.smell, finding.evaluation.match_condition
+            )
+        }
+    }
 }
 
 /// One Issue Index line, without the detail pointer the Finding Log appends.
@@ -627,5 +649,24 @@ mod tests {
         assert_eq!(source_line_marker(7, 7), ">");
         assert_eq!(source_line_marker(6, 7), " ");
         assert_eq!(source_line_marker(8, 7), " ");
+        assert_eq!(super::short_symbol("crate::orders::charge"), "charge");
+        assert_eq!(super::short_symbol("plain_fn"), "plain_fn");
+    }
+
+    #[test]
+    fn summary_issue_line_adds_human_context_for_errors_and_findings() {
+        let error = super::ReportError {
+            message: "unexpected token".into(),
+            location: Some(super::Location {
+                path: "src/lib.rs".into(),
+                line: 4,
+                column: 2,
+            }),
+            rule_id: None,
+        };
+        assert_eq!(
+            super::summary_issue_line(super::FindingLogTarget::Error(0, &error)),
+            "E000001 | scanner_error | scanner | src/lib.rs:4:2 — unexpected token"
+        );
     }
 }

@@ -37,38 +37,45 @@ smells doctor
 Codebase Health
   ██████████████████░░  90/100  Great
   1 files · 1 blocking · 0 ignored · 0 review warnings · 1/23 smells matched
+  Score formula: 100 base - 10 blocking - 0 review (75+ Great, 50-74 Needs work, <50 Critical)
+
+By Category (applicable smells)
+  Bloaters           1/5 active   clean: Data Clumps, Large Class, Long Method, Primitive Obsession
+  OO Abusers         0/4 active   all clean
+  Change Preventers  0/3 active   all clean
+  Dispensables       0/6 active   all clean
+  Couplers           0/5 active   all clean
 
 Smells (hard blockers first)
   Smell                Category  Blocking  Ignored  Review
   Long Parameter List  bloaters         1        0       0
 
 Next steps
-  1. smells check
+  1. smells init
+  2. smells check
 ```
 
-`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`, `.gitignore` for scan output, and a pre-commit hook), prints your 0–100 health score and burndown, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP scores use real numbers (skip with `--no-prompt`; a decline is remembered).
+`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`, `.gitignore` for scan output, and a pre-commit hook), prints your 0–100 health score with its formula, shows active vs. clean smells across all 5 categories, ranks production hotspots first, computes your smell burn rate and trend against `--base` / `origin/main` / a recent commit checkpoint, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP (`complex untested functions`) scores use real numbers (skip with `--no-prompt`; a decline is remembered).
 
-## 3. Gate your branch
+## 3. Set up & gate your branch (one offline command)
 
-Save a starter policy for your language ([Python](examples/python-quality-policy.json), [TypeScript](examples/typescript-quality-policy.json), or [Rust](examples/quality-policy.json)) and check your branch against `main`:
+Run `smells init --hook` to write a starter `quality-policy.json` from the embedded rule packs ([Python](examples/python-quality-policy.json), [TypeScript](examples/typescript-quality-policy.json), or [Rust](examples/quality-policy.json)), ignore generated scan artifacts in `.gitignore`, and install a pre-commit hook that gates only newly introduced smells:
 
 ```sh
-curl -fsSLo quality-policy.json \
-  https://raw.githubusercontent.com/mindful-time/smells/v0.7.0/examples/python-quality-policy.json
-
+smells init --hook
 smells check --base origin/main
 ```
 
 ```text
-Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | delta: +1 | new_ignores: 0
-  F000001 | blocking | python.function_arguments | orders.py:1:1
+Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy smell(s) unchanged).
+Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | legacy_review: 0 | delta: +1 | new_ignores: 0
+  F000001 | blocking | python.function_arguments | orders.py:1:1 — Long Parameter List (`publish`: parameter count 8, matches > 7)
 Finding Log: smells-findings.log
 Start at the Issue Index, then read every referenced detail.
 ```
 
-- Terminal output stays compact; full details go to `smells-findings.log` with blockers at the top.
-- Each finding explains why it matched, links to its reference guide, and includes embedded `when_to_ignore` guidance.
-- Leave off `--base` to check the whole repository. Add `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore`.
+- Terminal output gives a plain-English verdict and names the smell, symbol, and limit on each blocker; `smells-findings.log` remains a complete, lossless log for coding agents (raw evidence, contracts, source excerpts, and ignore guidance).
+- Leave off `--base` to check the whole repository. `smells init` adds `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore` automatically.
 
 ## How blocking works
 
@@ -93,7 +100,7 @@ Ignored findings stay visible in reports. Unknown, malformed, or unused ignores 
 
 ### Pre-commit
 
-`--staged` scans the exact Git index snapshot you are about to commit. With [`pre-commit`](https://pre-commit.com/):
+Run `smells init --hook` to install a `.git/hooks/pre-commit` script automatically (safe for unborn initial commits and existing repos). `--staged` scans the exact Git index snapshot you are about to commit. Or with [`pre-commit`](https://pre-commit.com/):
 
 ```yaml
 repos:
@@ -156,7 +163,8 @@ Not supported yet: Java, Kotlin, JavaScript, and JSX. `smells` complements your 
 
 | Command | What it does |
 | --- | --- |
-| `smells doctor` | Zero-config health score, smell table, burndown, setup checks, and next steps |
+| `smells init` | Offline setup: writes starter `quality-policy.json`, updates `.gitignore`, and installs pre-commit hook with `--hook` |
+| `smells doctor` | Zero-config health score, 5-category scorecard, smell table, burn rate & trend, setup checks, and next steps |
 | `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder) |
 | `smells check --staged --base HEAD` | Scan staged files before committing |
 | `smells policy show` | Show active rules and thresholds in your policy |
