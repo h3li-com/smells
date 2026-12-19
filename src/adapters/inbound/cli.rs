@@ -11,14 +11,168 @@ use crate::{
         model::{ScanRequest, ScanTarget},
         ports::inbound::Scanner,
     },
-    coverage, doctor, metrics, policy, report,
+    coverage, doctor, init, metrics, policy, report,
 };
 
-const USAGE: &str = "smells --version\nsmells check [--path DIR | --staged] [--policy FILE] [--base REF] [--evidence FILE] [--coverage LCOV] [--no-prompt] [--format table|json] [--report FILE] [--log FILE] [policy group selectors]\nsmells policy show [--policy FILE] [--format table|json] [policy group selectors]\nsmells contracts validate [--policy FILE]\nsmells doctor [--policy FILE] [--path DIR] [--coverage LCOV] [--no-prompt] [--base REF] [--format table|json]\nsmells rules [--rule-pack rust-v1|python-v1|typescript-v1]\n\ncheck scans --path . unless --path or --staged is given.\n--policy defaults to quality-policy.json in the --path directory (or the current directory).\n--log defaults to smells-findings.log unless --format is given; --format table prints every finding instead.\n--coverage reads LCOV line coverage for exact CRAP scores. Without it, doctor and check (on --path without --base) find lcov.info, coverage/lcov.info or target/llvm-cov/lcov.info, and at a terminal offer to run the project's coverage tool. --no-prompt or SMELLS_NO_PROMPT=1 skips the offer, and declining it is remembered for the Git repository.\n\npolicy group selectors: --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME";
+const HELP_OVERVIEW: &str = "\
+smells — deterministic code-smell scanner for Rust, Python, and TypeScript
+
+Quick start:
+  1. smells init --hook     Create quality-policy.json, update .gitignore, install pre-commit hook
+  2. smells doctor          See codebase health score, all 23 smells, hotspots, and smell burn rate
+  3. smells check           Scan the repo and write the lossless Finding Log (smells-findings.log)
+
+Commands:
+  smells init               Set up a starter policy, .gitignore entries, and optional pre-commit hook
+  smells doctor             Health check, governance preflight, category scorecard, and burn rate
+  smells check              Scan files or staged changes against quality-policy.json
+  smells policy show        Print the resolved policy rules, modes, and ignore guidance
+  smells contracts validate Validate quality-policy.json against the bundled rule-pack contract
+  smells rules              Print the full rule-pack registry JSON
+  smells --version          Print the scanner version
+
+Exit codes:
+  0  Clean or only non-blocking review signals
+  1  Blocking smell findings or policy regressions
+  2  Configuration, parse, coverage, or git-history error (incomplete scan)
+
+Run `smells <command> --help` for options and examples.";
+
+const HELP_INIT: &str = "\
+smells init [--path DIR] [--rule-pack rust-v1|python-v1|typescript-v1] [--hook] [--force]
+
+Offline one-command setup for a repository:
+  - Writes quality-policy.json from the embedded starter policy for the detected language
+  - Adds smells-findings.log, smells-report.json, and lcov.info to .gitignore
+  - With --hook, installs a Git pre-commit hook running `smells check --staged --base HEAD`
+    (blocks only newly introduced smells; never fails on legacy debt)
+
+Options:
+  --path DIR          Target project directory (default: .)
+  --rule-pack PACK    Choose starter pack explicitly (rust-v1, python-v1, typescript-v1)
+  --hook              Install or verify .git/hooks/pre-commit
+  --force             Overwrite an existing quality-policy.json or append to an existing hook
+
+Examples:
+  smells init --hook
+  smells init --path services/api --rule-pack python-v1 --hook";
+
+const HELP_DOCTOR: &str = "\
+smells doctor [--path DIR] [--policy FILE] [--coverage LCOV] [--base REF] [--no-prompt] [--format table|json]
+
+Read-only health check and governance preflight:
+  - Checks policy, LCOV coverage, Git history, suppressions, AGENTS.md, CODEOWNERS, .gitignore, pre-commit hook
+  - Scores codebase health (0-100) across all 5 smell categories (showing active and clean smells)
+  - Tracks smell burn rate against --base, origin/main, or a recent historical checkpoint
+
+Options:
+  --path DIR          Directory to inspect (default: .)
+  --policy FILE       Explicit policy file (otherwise uses local policy or inferred starter)
+  --coverage LCOV     LCOV file for exact CRAP scores (auto-discovers lcov.info / coverage/lcov.info / target/llvm-cov/lcov.info)
+  --base REF          Git ref to measure burn rate and burndown against
+  --no-prompt         Skip interactive coverage-generation offer (or set SMELLS_NO_PROMPT=1)
+  --format table|json Output format (default: table)
+
+Examples:
+  smells doctor
+  smells doctor --base origin/main
+  smells doctor --coverage lcov.info --format json";
+
+const HELP_CHECK: &str = "\
+smells check [--path DIR | --staged] [--policy FILE] [--base REF] [--evidence FILE] [--coverage LCOV] [--no-prompt] [--format table|json] [--report FILE] [--log FILE] [policy group selectors]
+
+Scan source code against quality-policy.json.
+  - Defaults to --path . and quality-policy.json in that directory.
+  - Without --format, writes the complete lossless Finding Log for agents to smells-findings.log
+    and prints a concise human verdict summary to stdout.
+  - With --base REF (or --staged --base HEAD), ratchets against the base commit so only new
+    or worsened blocking smells fail the check while legacy debt stays non-blocking.
+  - Without --coverage (on --path without --base), auto-discovers lcov.info, coverage/lcov.info,
+    or target/llvm-cov/lcov.info, and at a terminal offers to run the project's coverage tool.
+
+Policy group selectors:
+  --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME
+
+Exit codes:
+  0  Passed (no blocking smells or regressions)
+  1  Blocked (one or more blocking findings)
+  2  Scan error (missing policy, syntax error, stale coverage, or invalid flags)
+
+Examples:
+  smells check
+  smells check --staged --base HEAD
+  smells check --base origin/main --coverage lcov.info
+  smells check --format table";
+
+const HELP_POLICY_SHOW: &str = "\
+smells policy show [--policy FILE] [--format table|json] [policy group selectors]
+
+Print the resolved policy rules, active groups, modes, and when-to-ignore guidance.
+
+Policy group selectors:
+  --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME
+
+Examples:
+  smells policy show
+  smells policy show --format json";
+
+const HELP_CONTRACTS_VALIDATE: &str = "\
+smells contracts validate [--policy FILE]
+
+Validate quality-policy.json (or --policy FILE) against the bundled rule-pack contract.
+
+Examples:
+  smells contracts validate
+  smells contracts validate --policy custom-policy.json";
+
+const HELP_RULES: &str = "\
+smells rules [--rule-pack rust-v1|python-v1|typescript-v1]
+
+Print the bundled rule-pack registry JSON (defaults to rust-v1).
+
+Examples:
+  smells rules
+  smells rules --rule-pack python-v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HelpTopic {
+    Overview,
+    Init,
+    Doctor,
+    Check,
+    PolicyShow,
+    ContractsValidate,
+    Rules,
+}
+
+fn help_topic(args: &[String]) -> HelpTopic {
+    match args.first().map(String::as_str) {
+        Some("init") => HelpTopic::Init,
+        Some("doctor") => HelpTopic::Doctor,
+        Some("check") => HelpTopic::Check,
+        Some("policy") => HelpTopic::PolicyShow,
+        Some("contracts") => HelpTopic::ContractsValidate,
+        Some("rules") => HelpTopic::Rules,
+        _ => HelpTopic::Overview,
+    }
+}
+
+fn help_text(topic: HelpTopic) -> &'static str {
+    match topic {
+        HelpTopic::Overview => HELP_OVERVIEW,
+        HelpTopic::Init => HELP_INIT,
+        HelpTopic::Doctor => HELP_DOCTOR,
+        HelpTopic::Check => HELP_CHECK,
+        HelpTopic::PolicyShow => HELP_POLICY_SHOW,
+        HelpTopic::ContractsValidate => HELP_CONTRACTS_VALIDATE,
+        HelpTopic::Rules => HELP_RULES,
+    }
+}
 
 enum Command {
-    Help,
+    Help(HelpTopic),
     Version,
+    Init(init::InitOptions),
     Rules(String),
     Validate(PathBuf),
     Show(ShowOptions),
@@ -427,25 +581,85 @@ fn wants_help(args: &[String]) -> bool {
 
 fn command(args: &[String]) -> Result<Command, CommandError> {
     if args.is_empty() || wants_help(args) {
-        return Ok(Command::Help);
+        return Ok(Command::Help(help_topic(args)));
     }
     if args == ["--version"] {
         return Ok(Command::Version);
     }
-    if args[0] == "rules" {
-        return rules_command(args).map_err(CommandError::from);
+    subcommand(args)
+}
+
+fn subcommand(args: &[String]) -> Result<Command, CommandError> {
+    match args[0].as_str() {
+        "init" => init_command(args).map_err(CommandError::from),
+        "rules" => rules_command(args).map_err(CommandError::from),
+        "doctor" => doctor_command(args).map_err(CommandError::from),
+        "check" => operation_command(args, false),
+        _ => two_word_subcommand(args),
     }
-    if args.starts_with(&["policy".into(), "show".into()]) {
-        return show_command(args);
+}
+
+fn two_word_subcommand(args: &[String]) -> Result<Command, CommandError> {
+    match (args[0].as_str(), args.get(1).map(String::as_str)) {
+        ("policy", Some("show")) => show_command(args),
+        ("contracts", Some("validate")) => operation_command(args, true),
+        _ => Err(CommandError::Invalid("unknown command; use --help".into())),
     }
-    if args[0] == "doctor" {
-        return doctor_command(args).map_err(CommandError::from);
+}
+
+#[derive(Default)]
+struct PendingInitOptions {
+    path: Option<PathBuf>,
+    rule_pack: Option<String>,
+    hook: bool,
+    force: bool,
+}
+
+fn init_switch(flag: &str, pending: &mut PendingInitOptions) -> Result<bool, String> {
+    let slot = match flag {
+        "--hook" => &mut pending.hook,
+        "--force" => &mut pending.force,
+        _ => return Ok(false),
+    };
+    if *slot {
+        return Err(format!("unknown, repeated or invalid option: {flag}"));
     }
-    let contracts = args.starts_with(&["contracts".into(), "validate".into()]);
-    if !contracts && args[0] != "check" {
-        return Err(CommandError::Invalid("unknown command; use --help".into()));
+    *slot = true;
+    Ok(true)
+}
+
+fn init_value_option(
+    flag: &str,
+    value: &str,
+    pending: &mut PendingInitOptions,
+) -> Result<(), String> {
+    match flag {
+        "--path" => set_once(&mut pending.path, PathBuf::from(value), true, flag),
+        "--rule-pack" => set_once(&mut pending.rule_pack, value.to_string(), true, flag),
+        _ => Err(format!("unknown, repeated or invalid option: {flag}")),
     }
-    operation_command(args, contracts)
+}
+
+fn init_command(args: &[String]) -> Result<Command, String> {
+    let mut pending = PendingInitOptions::default();
+    let mut rest = &args[1..];
+    while let Some((flag, after)) = rest.split_first() {
+        if init_switch(flag, &mut pending)? {
+            rest = after;
+            continue;
+        }
+        let (value, after) = after
+            .split_first()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        init_value_option(flag, value, &mut pending)?;
+        rest = after;
+    }
+    Ok(Command::Init(init::InitOptions {
+        path: pending.path.unwrap_or_else(|| PathBuf::from(".")),
+        rule_pack: pending.rule_pack,
+        hook: pending.hook,
+        force: pending.force,
+    }))
 }
 
 #[derive(Default)]
@@ -768,11 +982,81 @@ fn check_coverage(options: &CheckOptions) -> Option<PathBuf> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct VerdictCounts {
+    errors: usize,
+    blocking: usize,
+    review: usize,
+    ignored: usize,
+}
+
+fn verdict_explanation(
+    counts: VerdictCounts,
+    ratchet: Option<&crate::core::ratchet::RatchetSummary>,
+) -> String {
+    if counts.errors > 0 {
+        return format!(
+            "Scan incomplete: {} error(s) prevented full analysis. Fix the error(s) below and rerun.",
+            counts.errors
+        );
+    }
+    if let Some(ratchet) = ratchet {
+        return ratchet_verdict_explanation(counts.blocking, ratchet);
+    }
+    if counts.blocking > 0 {
+        return format!(
+            "Blocked: {} blocking smell(s) found ({} review, {} ignored).",
+            counts.blocking, counts.review, counts.ignored
+        );
+    }
+    if counts.review > 0 {
+        return format!(
+            "Passed: 0 blocking smells ({} non-blocking review signal(s), {} ignored).",
+            counts.review, counts.ignored
+        );
+    }
+    format!(
+        "Clean: 0 blocking smells and 0 review signals ({} ignored).",
+        counts.ignored
+    )
+}
+
+fn ratchet_verdict_explanation(
+    blocking: usize,
+    ratchet: &crate::core::ratchet::RatchetSummary,
+) -> String {
+    if blocking > 0 {
+        return format!(
+            "Blocked: {blocking} new or worsened blocking smell(s) since {} ({} legacy smell(s) unchanged).",
+            ratchet.reference_ref, ratchet.legacy_within_envelope
+        );
+    }
+    if ratchet.burndown_delta < 0 {
+        return format!(
+            "Passed: 0 new blocking smells and paid down {} legacy blocker(s) since {} ({} legacy left).",
+            ratchet.burndown_delta.unsigned_abs(),
+            ratchet.reference_ref,
+            ratchet.legacy_within_envelope
+        );
+    }
+    format!(
+        "Passed: 0 new blocking smells since {} ({} legacy smell(s) unchanged).",
+        ratchet.reference_ref, ratchet.legacy_within_envelope
+    )
+}
+
 fn print_hook_summary(
     report: &report::Report,
     log_path: &std::path::Path,
     report_path: Option<&std::path::Path>,
 ) {
+    let counts = VerdictCounts {
+        errors: report.summary.error_count,
+        blocking: report.summary.blocking_findings,
+        review: report.summary.review_signals,
+        ignored: report.summary.ignored_findings,
+    };
+    println!("{}", verdict_explanation(counts, report.ratchet.as_ref()));
     println!(
         "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
         report.summary.verdict,
@@ -858,21 +1142,29 @@ fn write_finding_log(report: &report::Report, path: &std::path::Path) -> Result<
         .map_err(|error| format!("cannot write finding log {}: {error}", path.display()))
 }
 
+fn run_rules(rule_pack: &str) -> Result<u8, String> {
+    let _registry = policy::registry(rule_pack)?;
+    println!("{}", policy::registry_json(rule_pack)?.trim());
+    Ok(0)
+}
+
 pub(crate) fn run(args: &[String], scanner: &dyn Scanner) -> Result<u8, String> {
-    match command(args).map_err(CommandError::into_message)? {
-        Command::Help => {
-            println!("{USAGE}");
+    let parsed = command(args).map_err(CommandError::into_message)?;
+    execute(parsed, scanner)
+}
+
+fn execute(parsed: Command, scanner: &dyn Scanner) -> Result<u8, String> {
+    match parsed {
+        Command::Help(topic) => {
+            println!("{}", help_text(topic));
             Ok(0)
         }
         Command::Version => {
             println!("smells {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        Command::Rules(rule_pack) => {
-            let _registry = policy::registry(&rule_pack)?;
-            println!("{}", policy::registry_json(&rule_pack)?.trim());
-            Ok(0)
-        }
+        Command::Init(options) => init::run(&options),
+        Command::Rules(rule_pack) => run_rules(&rule_pack),
         Command::Validate(policy_path) => validate_contracts(&policy_path),
         Command::Show(options) => show_policy(&options),
         Command::Check(options) => check(&options, scanner),
@@ -1079,19 +1371,164 @@ mod tests {
 
     #[test]
     fn help_is_printed_for_any_command() {
-        for args in [
-            vec!["--help"],
-            vec!["-h"],
-            vec!["check", "--help"],
-            vec!["doctor", "-h"],
-            vec!["policy", "show", "--help"],
-            vec!["check", "--path", "src", "-h"],
+        for (args, expected_topic, expected_snippet) in [
+            (vec!["--help"], HelpTopic::Overview, "Quick start:"),
+            (vec!["-h"], HelpTopic::Overview, "Exit codes:"),
+            (vec!["init", "--help"], HelpTopic::Init, "smells init"),
+            (vec!["check", "--help"], HelpTopic::Check, "smells check"),
+            (vec!["doctor", "-h"], HelpTopic::Doctor, "smells doctor"),
+            (
+                vec!["policy", "show", "--help"],
+                HelpTopic::PolicyShow,
+                "smells policy show",
+            ),
+            (
+                vec!["contracts", "validate", "--help"],
+                HelpTopic::ContractsValidate,
+                "smells contracts validate",
+            ),
+            (vec!["rules", "-h"], HelpTopic::Rules, "smells rules"),
+            (
+                vec!["check", "--path", "src", "-h"],
+                HelpTopic::Check,
+                "smells-findings.log",
+            ),
         ] {
+            let Ok(Command::Help(topic)) = command(&arguments(&args)) else {
+                panic!("expected help for {args:?}");
+            };
+            assert_eq!(topic, expected_topic, "{args:?}");
             assert!(
-                matches!(command(&arguments(&args)), Ok(Command::Help)),
-                "{args:?}"
+                help_text(topic).contains(expected_snippet),
+                "{topic:?} missing {expected_snippet}"
             );
         }
+    }
+
+    #[test]
+    fn init_command_parses_options_and_rejects_invalid_or_repeated_flags() {
+        let Ok(Command::Init(parsed)) = command(&arguments(&[
+            "init",
+            "--path",
+            "services/api",
+            "--rule-pack",
+            "python-v1",
+            "--hook",
+            "--force",
+        ])) else {
+            panic!("init rejected valid flags");
+        };
+        assert_eq!(parsed.path, PathBuf::from("services/api"));
+        assert_eq!(parsed.rule_pack.as_deref(), Some("python-v1"));
+        assert!(parsed.hook);
+        assert!(parsed.force);
+
+        let Ok(Command::Init(defaults)) = command(&arguments(&["init"])) else {
+            panic!("bare init was rejected");
+        };
+        assert_eq!(defaults.path, PathBuf::from("."));
+        assert_eq!(defaults.rule_pack, None);
+        assert!(!defaults.hook);
+        assert!(!defaults.force);
+
+        for invalid in [
+            vec!["init", "--hook", "--hook"],
+            vec!["init", "--force", "--force"],
+            vec!["init", "--path"],
+            vec!["init", "--unknown", "x"],
+        ] {
+            assert!(command(&arguments(&invalid)).is_err(), "{invalid:?}");
+        }
+
+        assert!(matches!(
+            command(&arguments(&["doctor"])),
+            Ok(Command::Doctor(_))
+        ));
+        assert!(matches!(
+            command(&arguments(&["rules"])),
+            Ok(Command::Rules(_))
+        ));
+        assert!(matches!(
+            command(&arguments(&["policy", "show", "--policy", "p.json"])),
+            Ok(Command::Show(_))
+        ));
+    }
+
+    #[test]
+    fn verdict_explanation_covers_clean_review_blocked_error_and_ratchet_states() {
+        let base = VerdictCounts {
+            errors: 0,
+            blocking: 0,
+            review: 0,
+            ignored: 0,
+        };
+        assert_eq!(
+            verdict_explanation(base, None),
+            "Clean: 0 blocking smells and 0 review signals (0 ignored)."
+        );
+        assert_eq!(
+            verdict_explanation(
+                VerdictCounts {
+                    review: 3,
+                    ignored: 1,
+                    ..base
+                },
+                None
+            ),
+            "Passed: 0 blocking smells (3 non-blocking review signal(s), 1 ignored)."
+        );
+        assert_eq!(
+            verdict_explanation(
+                VerdictCounts {
+                    blocking: 2,
+                    review: 1,
+                    ..base
+                },
+                None
+            ),
+            "Blocked: 2 blocking smell(s) found (1 review, 0 ignored)."
+        );
+        assert!(
+            verdict_explanation(VerdictCounts { errors: 1, ..base }, None)
+                .starts_with("Scan incomplete: 1 error(s)")
+        );
+        let mut ratchet = crate::core::ratchet::RatchetSummary {
+            reference_ref: "HEAD".into(),
+            reference_commit: "abc1234".into(),
+            reference_blockers: 5,
+            candidate_blockers: 5,
+            regressed_blockers: 0,
+            legacy_within_envelope: 5,
+            legacy_review: 2,
+            legacy_review_keys: std::collections::BTreeSet::new(),
+            burndown_delta: 0,
+            reference_suppressions: 0,
+            candidate_suppressions: 0,
+            new_suppressions: 0,
+            suppression_guardrail_triggered: false,
+            policy_changed: false,
+            policy_weakened_rules: Vec::new(),
+        };
+        assert_eq!(
+            verdict_explanation(base, Some(&ratchet)),
+            "Passed: 0 new blocking smells since HEAD (5 legacy smell(s) unchanged)."
+        );
+        ratchet.burndown_delta = -2;
+        ratchet.legacy_within_envelope = 3;
+        assert_eq!(
+            verdict_explanation(base, Some(&ratchet)),
+            "Passed: 0 new blocking smells and paid down 2 legacy blocker(s) since HEAD (3 legacy left)."
+        );
+        assert_eq!(
+            verdict_explanation(
+                VerdictCounts {
+                    blocking: 1,
+                    ..base
+                },
+                Some(&ratchet)
+            ),
+            "Blocked: 1 new or worsened blocking smell(s) since HEAD (3 legacy smell(s) unchanged)."
+        );
     }
 
     #[test]
@@ -1107,9 +1544,10 @@ mod tests {
             ],
             vec!["doctor", "--policy", "-h"],
             vec!["rules", "--rule-pack", "--help"],
+            vec!["init", "--path", "-h"],
         ] {
             assert!(
-                !matches!(command(&arguments(&args)), Ok(Command::Help)),
+                !matches!(command(&arguments(&args)), Ok(Command::Help(_))),
                 "{args:?}"
             );
         }

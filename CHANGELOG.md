@@ -6,6 +6,40 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## 0.7.0 - 2026-12-18
 
+- Add offline one-command setup (`smells init [--path DIR] [--rule-pack rust-v1|python-v1|typescript-v1] [--hook] [--force]`):
+  infers the repository language (or uses `--rule-pack`), writes a starter
+  `quality-policy.json` from the embedded templates, adds `smells-findings.log`,
+  `smells-report.json`, and `lcov.info` to `.gitignore`, and with `--hook`
+  installs a `.git/hooks/pre-commit` hook that runs `smells check --staged --base HEAD`
+  (falling back to `--staged` on an unborn initial commit and failing closed if an
+  unrelated hook already exists unless `--force` is given). Missing-policy and
+  governance hints now recommend `smells init` instead of `curl`.
+- Add per-subcommand `--help` (`smells --help`, `smells init --help`,
+  `smells doctor --help`, `smells check --help`, `smells policy show --help`,
+  `smells contracts validate --help`, `smells rules --help`) with quick-start
+  steps, examples, and exit codes.
+- Improve `smells check` terminal readability while keeping `smells-findings.log`
+  100% lossless for coding agents: stdout prints a plain-English verdict line
+  (highlighting new vs. legacy blockers under `--base`/`--staged`) and enriches
+  each stdout blocker summary with the smell name, symbol, and observed vs.
+  threshold values while preserving the greppable `Scan summary | ...` and Issue
+  Index prefix.
+- Upgrade `smells doctor` for at-a-glance codebase health and smell burn rate:
+  - Adds a `By Category (applicable smells)` scorecard across all 5 smell
+    categories showing active vs. clean smells (`categories` in doctor JSON).
+  - Adds a 1-line `Score formula` breakdown and clarifies `CRAP` as complex
+    untested functions.
+  - Ranks production files ahead of test files in `Top Hotspot Files`, tagging
+    test files as `(test)` (`is_test` in doctor JSON).
+  - Adds a `Trend` and burn-rate summary (`Improving` / `Holding steady` /
+    `Growing debt`, blockers burned/added per commit and per week, plus paydown
+    runway to 0 blockers; `commits_elapsed`, `days_elapsed`,
+    `historical_checkpoint`, and `trend` in doctor JSON), automatically falling
+    back to a recent historical checkpoint (up to `HEAD~10`) on clean default
+    branches so `smells doctor` on `main` shows live recent burn rate.
+  - Includes `--coverage <file>` in `doctor`'s suggested `smells check --base`
+    next step when LCOV coverage was loaded so `doctor` and `check --base`
+    reconcile exact measured-CRAP counts.
 - Make scan output easier to read. Policy evaluations in the Finding Log and
   table output read as prose (`82% (41/50), tokens 120`, `minimum similarity
   82%`) instead of raw JSON; the JSON report is unchanged. The Finding Log

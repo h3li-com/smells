@@ -176,7 +176,7 @@ pub(crate) struct Report {
     pub(crate) ratchet: Option<RatchetSummary>,
     pub(crate) attestation: RunAttestation,
     implementation_results: Vec<ImplementationResult>,
-    smell_results: Vec<SmellResult>,
+    pub(crate) smell_results: Vec<SmellResult>,
     coverage: Vec<Value>,
     #[serde(flatten)]
     pub(crate) evidence: ReportEvidence,

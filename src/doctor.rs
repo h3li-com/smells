@@ -36,6 +36,14 @@ const STANDARD_POLICY_FILES: [&str; 5] = [
 const DEFAULT_BASE_REFS: [&str; 2] = ["origin/main", "origin/master"];
 const HISTORY_WINDOW: usize = 200;
 const HOTSPOT_LIMIT: usize = 5;
+const HISTORICAL_CHECKPOINT_COMMITS: usize = 10;
+const CATEGORY_ORDER: [&str; 5] = [
+    "bloaters",
+    "object-orientation-abusers",
+    "change-preventers",
+    "dispensables",
+    "couplers",
+];
 
 const RUST_STARTER_POLICY: &str = include_str!("../examples/quality-policy.json");
 const PYTHON_STARTER_POLICY: &str = include_str!("../examples/python-quality-policy.json");
@@ -78,6 +86,9 @@ pub(crate) struct DoctorReport {
 pub(crate) struct Burndown {
     pub base_ref: String,
     pub base_commit: String,
+    pub commits_elapsed: usize,
+    pub days_elapsed: usize,
+    pub historical_checkpoint: bool,
     pub base_score: u8,
     pub current_score: u8,
     pub score_delta: isize,
@@ -105,6 +116,16 @@ pub(crate) struct SmellDelta {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+pub(crate) struct CategorySummary {
+    pub category: String,
+    pub active_smells: usize,
+    pub total_smells: usize,
+    pub blocking: usize,
+    pub review: usize,
+    pub clean_smells: Vec<String>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Diagnostics {
     pub score: u8,
     pub grade: &'static str,
@@ -118,6 +139,7 @@ pub(crate) struct Diagnostics {
     pub not_applicable_smells: usize,
     /// Non-blocking CRAP findings left out because they assume 0% coverage.
     pub estimated_crap_hidden: usize,
+    pub categories: Vec<CategorySummary>,
     pub smells: Vec<SmellDiagnostic>,
     pub hotspots: Vec<HotspotFile>,
 }
@@ -149,6 +171,24 @@ impl CrapView {
     }
 }
 
+/// Penalties deducted from 100 for blocking findings and review signals.
+pub(crate) fn health_score_penalties(
+    scanned_files: usize,
+    blocking_findings: usize,
+    review_signals: usize,
+) -> (u8, u8) {
+    let files = scanned_files.max(10);
+    let blocking_penalty = blocking_findings
+        .saturating_mul(100)
+        .div_ceil(files)
+        .min(75);
+    let review_penalty = (review_signals.saturating_mul(5) / files).min(25);
+    (
+        u8::try_from(blocking_penalty).unwrap_or(75),
+        u8::try_from(review_penalty).unwrap_or(25),
+    )
+}
+
 /// Scores findings per scanned file, so codebases of different sizes compare fairly:
 /// every blocking finding per 100 files costs a point (at least one, at most 75), and
 /// every review signal per 20 files costs a point (at most 25). A codebase under 10
@@ -158,13 +198,9 @@ pub(crate) fn health_score(
     blocking_findings: usize,
     review_signals: usize,
 ) -> u8 {
-    let files = scanned_files.max(10);
-    let blocking_penalty = blocking_findings
-        .saturating_mul(100)
-        .div_ceil(files)
-        .min(75);
-    let review_penalty = (review_signals.saturating_mul(5) / files).min(25);
-    100u8.saturating_sub(u8::try_from(blocking_penalty + review_penalty).unwrap_or(u8::MAX))
+    let (blocking_penalty, review_penalty) =
+        health_score_penalties(scanned_files, blocking_findings, review_signals);
+    100u8.saturating_sub(blocking_penalty.saturating_add(review_penalty))
 }
 
 /// The grade of a scan that reported errors, whatever its score.
@@ -194,6 +230,7 @@ pub(crate) struct HotspotFile {
     pub path: String,
     pub blocking: usize,
     pub review: usize,
+    pub is_test: bool,
 }
 
 fn check(id: &'static str, status: Status, detail: impl Into<String>) -> Check {
@@ -249,6 +286,22 @@ pub(crate) fn policy_language(root: &Path, explicit: Option<&Path>) -> Option<St
         .map(|registry| registry.language)
 }
 
+pub(crate) fn starter_policy_by_pack(rule_pack: &str) -> Option<(&'static str, &'static str)> {
+    match rule_pack {
+        "rust-v1" => Some(("rust-v1", RUST_STARTER_POLICY)),
+        "python-v1" => Some(("python-v1", PYTHON_STARTER_POLICY)),
+        "typescript-v1" => Some(("typescript-v1", TYPESCRIPT_STARTER_POLICY)),
+        _ => None,
+    }
+}
+
+pub(crate) fn infer_starter_pack(root: &Path) -> Result<(&'static str, &'static str), String> {
+    match infer_starter_policy(root)? {
+        ResolvedPolicy::BuiltIn { rule_pack, text } => Ok((rule_pack, text)),
+        ResolvedPolicy::File(_) => unreachable!("infer_starter_policy only returns BuiltIn"),
+    }
+}
+
 fn infer_starter_policy(root: &Path) -> Result<ResolvedPolicy, String> {
     let candidates: [(&[&str], &str, &str); 3] = [
         (&["Cargo.toml"], "rust-v1", RUST_STARTER_POLICY),
@@ -280,20 +333,90 @@ fn infer_starter_policy(root: &Path) -> Result<ResolvedPolicy, String> {
     }
 }
 
+fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            rev,
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!sha.is_empty()).then_some(sha)
+}
+
 fn detect_default_base(root: &Path) -> Option<&'static str> {
-    DEFAULT_BASE_REFS.into_iter().find(|candidate| {
-        Command::new("git")
-            .args([
-                "-C",
-                &root.to_string_lossy(),
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                candidate,
-            ])
-            .output()
-            .is_ok_and(|output| output.status.success())
-    })
+    DEFAULT_BASE_REFS
+        .into_iter()
+        .find(|candidate| git_rev_parse(root, candidate).is_some())
+}
+
+/// Finds a recent ancestor commit on `HEAD`'s first-parent line so `smells doctor`
+/// on the default branch still reports a real recent burn rate instead of `+0`.
+fn detect_historical_checkpoint(root: &Path) -> Option<String> {
+    let max_count = format!("{}", HISTORICAL_CHECKPOINT_COMMITS + 1);
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-list",
+            "--first-parent",
+            "--max-count",
+            &max_count,
+            "HEAD",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let count = String::from_utf8_lossy(&output.stdout).lines().count();
+    (count >= 2).then(|| format!("HEAD~{}", count - 1))
+}
+
+fn git_commit_timestamp(root: &Path, rev: &str) -> Option<u64> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "show",
+            "-s",
+            "--format=%ct",
+            rev,
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+fn git_commit_distance(root: &Path, base_commit: &str) -> (usize, usize) {
+    let range = format!("{base_commit}..HEAD");
+    let commits = Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "rev-list", "--count", &range])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(0);
+    let days = match (
+        git_commit_timestamp(root, base_commit),
+        git_commit_timestamp(root, "HEAD"),
+    ) {
+        (Some(base_ts), Some(head_ts)) if head_ts > base_ts => {
+            usize::try_from((head_ts - base_ts) / 86_400).unwrap_or(usize::MAX)
+        }
+        _ => 0,
+    };
+    (commits, days)
 }
 
 /// Runs every preflight check and, when inputs are valid, builds compact codebase smell
@@ -310,7 +433,7 @@ pub(crate) fn diagnose(
         Ok(ResolvedPolicy::File(path)) => path.clone(),
         _ => root.join("quality-policy.json"),
     };
-    let (diagnostics, burndown) = match &resolved {
+    let (diagnostics, burndown, coverage_file) = match &resolved {
         Ok(policy_source) => {
             let options = InputOptions {
                 coverage_path,
@@ -320,12 +443,18 @@ pub(crate) fn diagnose(
         }
         Err(error) => {
             checks.push(check("policy", Status::Error, error));
-            (None, None)
+            (None, None, None)
         }
     };
     append_governance_checks(root, &policy_file, &mut checks);
     let next_steps = match (&resolved, &diagnostics) {
-        (Ok(policy_source), Some(_)) => next_steps(root, policy_source, burndown.as_ref(), &checks),
+        (Ok(policy_source), Some(_)) => next_steps(
+            root,
+            policy_source,
+            burndown.as_ref(),
+            coverage_file.as_deref(),
+            &checks,
+        ),
         (Err(_), _) => missing_policy_steps(root),
         _ => Vec::new(),
     };
@@ -334,15 +463,6 @@ pub(crate) fn diagnose(
         diagnostics,
         burndown,
         next_steps,
-    }
-}
-
-/// The starter policy file for a rule pack, as published in `examples/`.
-fn starter_policy_file(rule_pack: &str) -> &'static str {
-    match rule_pack {
-        "python-v1" => "python-quality-policy.json",
-        "typescript-v1" => "typescript-quality-policy.json",
-        _ => "quality-policy.json",
     }
 }
 
@@ -359,38 +479,40 @@ fn shell_word(text: &str) -> String {
 }
 
 /// `path` as one shell word.
-fn shell_path(path: &Path) -> String {
+pub(crate) fn shell_path(path: &Path) -> String {
     shell_word(&path.display().to_string())
 }
 
-/// A command that saves the starter policy for `rule_pack` as `target`.
-fn starter_policy_command(rule_pack: &str, target: &Path) -> String {
-    format!(
-        "curl -fsSLo {} https://raw.githubusercontent.com/mindful-time/smells/v{}/examples/{}",
-        shell_path(target),
-        env!("CARGO_PKG_VERSION"),
-        starter_policy_file(rule_pack)
-    )
+/// An offline `smells init` command for `root` and an optional explicit `rule_pack`.
+fn init_policy_command(root: &Path, rule_pack: Option<&str>) -> String {
+    let mut command = String::from("smells init");
+    if root != Path::new(".") {
+        let _ = write!(command, " --path {}", shell_path(root));
+    }
+    if let Some(pack) = rule_pack {
+        let _ = write!(command, " --rule-pack {pack}");
+    }
+    command
 }
 
-/// How to add a policy when `smells check` finds none in `root`: the starter for the
-/// inferred language, or a pointer to `smells doctor` when the language is ambiguous.
+/// How to add a policy when `smells check` finds none in `root`: the offline `smells init`
+/// command for the inferred language, or a pointer to subprojects / `smells doctor`.
 pub(crate) fn missing_policy_hint(root: &Path) -> String {
-    let target = root.join("quality-policy.json");
     match infer_starter_policy(root) {
         Ok(ResolvedPolicy::BuiltIn { rule_pack, .. }) => format!(
-            "save the {rule_pack} starter policy with `{}`, or run `smells doctor` to try smells without one",
-            starter_policy_command(rule_pack, &target)
+            "run `{}` to save the {rule_pack} starter policy (add --hook for pre-commit), or run `smells doctor` to try smells without one",
+            init_policy_command(root, None)
         ),
         _ => match starter_subprojects(root).as_slice() {
-            [] => "pass --policy FILE, or run `smells doctor` to see the starter policies".into(),
+            [] => "run `smells init --rule-pack rust-v1|python-v1|typescript-v1`, pass --policy FILE, or run `smells doctor`".into(),
             found @ [(first, _), ..] => format!(
-                "no single starter policy fits this folder, but it holds {}; run `smells doctor --path {}` to set one up",
+                "no single starter policy fits this folder, but it holds {}; run `smells init --path {}` or `smells doctor --path {}` to set one up",
                 found
                     .iter()
                     .map(|(name, rule_pack)| format!("{name} ({rule_pack})"))
                     .collect::<Vec<_>>()
                     .join(", "),
+                shell_path(&subfolder(root, first)),
                 shell_path(&subfolder(root, first))
             ),
         },
@@ -399,7 +521,7 @@ pub(crate) fn missing_policy_hint(root: &Path) -> String {
 
 /// Immediate, non-hidden subfolders whose manifest picks a starter policy, as in a
 /// monorepo with `backend/Cargo.toml` and `frontend/package.json`.
-fn starter_subprojects(root: &Path) -> Vec<(String, &'static str)> {
+pub(crate) fn starter_subprojects(root: &Path) -> Vec<(String, &'static str)> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -421,7 +543,7 @@ fn starter_subprojects(root: &Path) -> Vec<(String, &'static str)> {
 }
 
 /// `name` under `root`, written without a leading `./` when `root` is the current folder.
-fn subfolder(root: &Path, name: &str) -> PathBuf {
+pub(crate) fn subfolder(root: &Path, name: &str) -> PathBuf {
     if root == Path::new(".") {
         PathBuf::from(name)
     } else {
@@ -430,7 +552,7 @@ fn subfolder(root: &Path, name: &str) -> PathBuf {
 }
 
 /// What to run when doctor finds no policy and cannot pick a starter: doctor on each
-/// subproject a manifest identifies, or else the starter command for every language.
+/// subproject a manifest identifies, or else the offline `smells init` command for each language.
 /// Several policy files at once need `--policy`, which the policy check already says.
 fn missing_policy_steps(root: &Path) -> Vec<String> {
     if STANDARD_POLICY_FILES
@@ -441,7 +563,6 @@ fn missing_policy_steps(root: &Path) -> Vec<String> {
     }
     let subprojects = starter_subprojects(root);
     if subprojects.is_empty() {
-        let target = root.join("quality-policy.json");
         return [
             ("Rust", "rust-v1"),
             ("Python", "python-v1"),
@@ -451,7 +572,7 @@ fn missing_policy_steps(root: &Path) -> Vec<String> {
         .map(|(language, rule_pack)| {
             format!(
                 "for {language} code: {}",
-                starter_policy_command(rule_pack, &target)
+                init_policy_command(root, Some(rule_pack))
             )
         })
         .collect();
@@ -471,14 +592,12 @@ fn next_steps(
     root: &Path,
     policy_source: &ResolvedPolicy,
     burndown: Option<&Burndown>,
+    coverage_file: Option<&str>,
     checks: &[Check],
 ) -> Vec<String> {
     let mut steps = Vec::new();
-    if let ResolvedPolicy::BuiltIn { rule_pack, .. } = policy_source {
-        steps.push(starter_policy_command(
-            rule_pack,
-            &root.join("quality-policy.json"),
-        ));
+    if let ResolvedPolicy::BuiltIn { .. } = policy_source {
+        steps.push(init_policy_command(root, None));
     }
     // A check that would exit 2 is not a next step; the error has to be fixed first.
     let errors = checks
@@ -507,8 +626,11 @@ fn next_steps(
     {
         let _ = write!(check, " --policy {}", shell_path(path));
     }
-    if let Some(burndown) = burndown {
+    if let Some(burndown) = burndown.filter(|entry| !entry.historical_checkpoint) {
         let _ = write!(check, " --base {}", shell_word(&burndown.base_ref));
+        if let Some(coverage) = coverage_file {
+            let _ = write!(check, " --coverage {}", shell_word(coverage));
+        }
     }
     steps.push(check);
     steps
@@ -613,7 +735,7 @@ pub(crate) fn artifacts_check(ignored: &[String]) -> Check {
             "gitignore",
             Status::Warn,
             format!(
-                "{} not ignored; add {} to .gitignore so scan output is never committed",
+                "{} not ignored; run `smells init` or add {} to .gitignore so scan output is never committed",
                 missing.join(" and "),
                 if missing.len() == 1 { "it" } else { "them" }
             ),
@@ -660,8 +782,8 @@ pub(crate) fn pre_commit_check(hooks: &[(String, String)]) -> Check {
         None => check(
             "pre_commit_hook",
             Status::Warn,
-            "no pre-commit hook runs smells; add `smells check --staged --base HEAD` \
-             (see the smells README pre-commit section)",
+            "no pre-commit hook runs smells; run `smells init --hook` to install \
+             `smells check --staged --base HEAD`",
         ),
     }
 }
@@ -695,7 +817,7 @@ fn diagnose_inputs(
     policy_source: &ResolvedPolicy,
     options: InputOptions<'_>,
     checks: &mut Vec<Check>,
-) -> (Option<Diagnostics>, Option<Burndown>) {
+) -> (Option<Diagnostics>, Option<Burndown>, Option<String>) {
     let captured = match policy_source {
         ResolvedPolicy::File(path) => input::working_tree(root, path, &SelectionOptions::default()),
         ResolvedPolicy::BuiltIn { text, .. } => {
@@ -706,7 +828,7 @@ fn diagnose_inputs(
         Ok(captured) => captured,
         Err(error) => {
             checks.push(check("policy", Status::Error, error));
-            return (None, None);
+            return (None, None, None);
         }
     };
     checks.push(policy_check(policy_source, &captured));
@@ -717,10 +839,10 @@ fn diagnose_inputs(
         &captured.registry,
     )));
     if exit_code(checks) != 0 {
-        return (None, None);
+        return (None, None, coverage_file);
     }
     let Some(report) = diagnose_scan(&captured, checks) else {
-        return (None, None);
+        return (None, None, coverage_file);
     };
     let diagnostics = diagnostics_from_report(&report, CrapView::Measured);
     checks.push(coverage_check(
@@ -730,7 +852,7 @@ fn diagnose_inputs(
     ));
     let comparable = diagnostics_from_report(&report, CrapView::Comparable);
     let burndown = run_burndown(root, policy_source, options.base_ref, &comparable, checks);
-    (Some(diagnostics), burndown)
+    (Some(diagnostics), burndown, coverage_file)
 }
 
 /// Loads explicit or conventional LCOV into the captured input. A coverage file that is
@@ -793,7 +915,7 @@ fn coverage_check(file: Option<&str>, captured: &CapturedInput, hidden: usize) -
             "coverage",
             Status::Warn,
             format!(
-                "no LCOV coverage found; hid {hidden} non-blocking CRAP estimate(s) that assume 0% coverage. Run `{}` (doctor and check offer to run it at a terminal unless you pass --no-prompt or declined before) or pass --coverage FILE",
+                "no LCOV coverage found; hid {hidden} non-blocking CRAP estimate(s) (CRAP = complex untested functions; assumes 0% coverage). Run `{}` (doctor and check offer to run it at a terminal unless you pass --no-prompt or declined before) or pass --coverage FILE",
                 coverage_hint(&captured.registry.language)
             ),
         ),
@@ -826,6 +948,60 @@ fn policy_check(source: &ResolvedPolicy, captured: &crate::core::model::Captured
     }
 }
 
+struct BurndownTarget {
+    base_ref: String,
+    strict: bool,
+    historical_checkpoint: bool,
+}
+
+fn git_working_tree_dirty(root: &Path) -> bool {
+    Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| !output.stdout.is_empty())
+}
+
+fn select_burndown_target(root: &Path, explicit_base: Option<&str>) -> Option<BurndownTarget> {
+    if let Some(base) = explicit_base {
+        return Some(BurndownTarget {
+            base_ref: base.to_owned(),
+            strict: true,
+            historical_checkpoint: false,
+        });
+    }
+    if let Some(default_ref) = detect_default_base(root) {
+        let on_clean_default = git_rev_parse(root, "HEAD") == git_rev_parse(root, default_ref)
+            && !git_working_tree_dirty(root);
+        if !on_clean_default {
+            return Some(BurndownTarget {
+                base_ref: default_ref.to_owned(),
+                strict: false,
+                historical_checkpoint: false,
+            });
+        }
+        return detect_historical_checkpoint(root)
+            .map(|base_ref| BurndownTarget {
+                base_ref,
+                strict: false,
+                historical_checkpoint: true,
+            })
+            .or_else(|| {
+                Some(BurndownTarget {
+                    base_ref: default_ref.to_owned(),
+                    strict: false,
+                    historical_checkpoint: false,
+                })
+            });
+    }
+    detect_historical_checkpoint(root).map(|base_ref| BurndownTarget {
+        base_ref,
+        strict: false,
+        historical_checkpoint: true,
+    })
+}
+
 fn run_burndown(
     root: &Path,
     policy_source: &ResolvedPolicy,
@@ -833,45 +1009,46 @@ fn run_burndown(
     current: &Diagnostics,
     checks: &mut Vec<Check>,
 ) -> Option<Burndown> {
-    let (target_ref, strict) = match explicit_base {
-        Some(base) => (base, true),
-        None => (detect_default_base(root)?, false),
-    };
-    diagnose_burndown(root, policy_source, target_ref, strict, current, checks)
+    let target = select_burndown_target(root, explicit_base)?;
+    diagnose_burndown(root, policy_source, &target, current, checks)
 }
 
 fn diagnose_burndown(
     root: &Path,
     policy_source: &ResolvedPolicy,
-    base_ref: &str,
-    strict: bool,
+    target: &BurndownTarget,
     current: &Diagnostics,
     checks: &mut Vec<Check>,
 ) -> Option<Burndown> {
-    let reference = capture_base_reference(root, policy_source, base_ref);
+    let reference = capture_base_reference(root, policy_source, &target.base_ref);
     let reference = match reference {
         Ok(reference) => reference,
         Err(error) => {
-            record_base_error(strict, error, checks);
+            record_base_error(target.strict, error, checks);
             return None;
         }
     };
     let base_diagnostics = match reference.captured.as_ref() {
-        Some(captured) => match analyze_base_snapshot(captured, base_ref) {
+        Some(captured) => match analyze_base_snapshot(captured, &target.base_ref) {
             Ok(diagnostics) => Some(diagnostics),
             Err(error) => {
-                record_base_error(strict, error, checks);
+                record_base_error(target.strict, error, checks);
                 return None;
             }
         },
         None => None,
     };
-    Some(burndown_between(
+    let (commits_elapsed, days_elapsed) = git_commit_distance(root, &reference.reference_commit);
+    let mut burndown = burndown_between(
         &reference.reference_ref,
         &reference.reference_commit,
         base_diagnostics.as_ref(),
         current,
-    ))
+    );
+    burndown.commits_elapsed = commits_elapsed;
+    burndown.days_elapsed = days_elapsed;
+    burndown.historical_checkpoint = target.historical_checkpoint;
+    Some(burndown)
 }
 
 fn capture_base_reference(
@@ -930,6 +1107,9 @@ pub(crate) fn burndown_between(
     Burndown {
         base_ref: base_ref.into(),
         base_commit: base_commit.into(),
+        commits_elapsed: 0,
+        days_elapsed: 0,
+        historical_checkpoint: false,
         base_score,
         current_score: current.score,
         score_delta: isize::from(current.score) - isize::from(base_score),
@@ -1024,6 +1204,7 @@ pub(crate) fn diagnostics_from_report(report: &Report, view: CrapView) -> Diagno
         count(|finding| matches!(finding.status.as_str(), "indicator" | "reported_by_role"));
     let signals: Vec<_> = shown.into_iter().map(FindingSignal::from_finding).collect();
     let smells = summarize_smells(&signals);
+    let categories = summarize_categories(&report.smell_results, &smells);
     let hotspots = summarize_hotspots(&signals);
     let scanned_files = report.scanned_files.len();
     let score = health_score(scanned_files, blocking_findings, review_signals);
@@ -1044,6 +1225,7 @@ pub(crate) fn diagnostics_from_report(report: &Report, view: CrapView) -> Diagno
         total_smells: report.summary.total_smell_patterns,
         not_applicable_smells: report.summary.not_applicable_smell_patterns,
         estimated_crap_hidden,
+        categories,
         smells,
         hotspots,
     }
@@ -1101,6 +1283,70 @@ fn summarize_smells(signals: &[FindingSignal<'_>]) -> Vec<SmellDiagnostic> {
     rows
 }
 
+fn ordered_category_keys<'a>(grouped: &BTreeMap<&'a str, Vec<&'a str>>) -> Vec<&'a str> {
+    let mut ordered_keys: Vec<&str> = CATEGORY_ORDER
+        .into_iter()
+        .filter(|category| grouped.contains_key(category))
+        .collect();
+    for category in grouped.keys() {
+        if !ordered_keys.contains(category) {
+            ordered_keys.push(category);
+        }
+    }
+    ordered_keys
+}
+
+fn summarize_categories(
+    smell_results: &[crate::report::SmellResult],
+    active: &[SmellDiagnostic],
+) -> Vec<CategorySummary> {
+    let active_by_smell: BTreeMap<&str, &SmellDiagnostic> =
+        active.iter().map(|row| (row.smell.as_str(), row)).collect();
+    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for result in smell_results
+        .iter()
+        .filter(|result| result.state != crate::report::SmellState::NotApplicable)
+    {
+        grouped
+            .entry(result.category.as_str())
+            .or_default()
+            .push(result.smell.as_str());
+    }
+    ordered_category_keys(&grouped)
+        .into_iter()
+        .map(|category| build_category_summary(category, &grouped[category], &active_by_smell))
+        .collect()
+}
+
+fn build_category_summary(
+    category: &str,
+    smell_names: &[&str],
+    active_by_smell: &BTreeMap<&str, &SmellDiagnostic>,
+) -> CategorySummary {
+    let mut active_smells = 0;
+    let mut blocking = 0;
+    let mut review = 0;
+    let mut clean_smells = Vec::new();
+    for name in smell_names {
+        if let Some(row) = active_by_smell.get(name) {
+            active_smells += 1;
+            blocking += row.blocking;
+            review += row.review;
+        } else {
+            clean_smells.push((*name).to_owned());
+        }
+    }
+    clean_smells.sort();
+    CategorySummary {
+        category: category.into(),
+        active_smells,
+        total_smells: smell_names.len(),
+        blocking,
+        review,
+        clean_smells,
+    }
+}
+
 fn summarize_hotspots(signals: &[FindingSignal<'_>]) -> Vec<HotspotFile> {
     let mut grouped: BTreeMap<&str, Vec<&FindingSignal<'_>>> = BTreeMap::new();
     for signal in signals.iter().filter(|signal| !signal.ignored) {
@@ -1112,12 +1358,13 @@ fn summarize_hotspots(signals: &[FindingSignal<'_>]) -> Vec<HotspotFile> {
             path: path.into(),
             blocking: items.iter().filter(|item| item.blocking).count(),
             review: items.iter().filter(|item| !item.blocking).count(),
+            is_test: crate::core::test_suite::conventional_test_path(path),
         })
         .collect();
     rows.sort_by(|left, right| {
-        right
-            .blocking
-            .cmp(&left.blocking)
+        left.is_test
+            .cmp(&right.is_test)
+            .then_with(|| right.blocking.cmp(&left.blocking))
             .then_with(|| right.review.cmp(&left.review))
             .then_with(|| left.path.cmp(&right.path))
     });
@@ -1324,6 +1571,18 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
             "total_smells": diagnostics.total_smells,
             "not_applicable_smells": diagnostics.not_applicable_smells,
             "estimated_crap_hidden": diagnostics.estimated_crap_hidden,
+            "categories": diagnostics
+                .categories
+                .iter()
+                .map(|row| json!({
+                    "category": row.category,
+                    "active_smells": row.active_smells,
+                    "total_smells": row.total_smells,
+                    "blocking": row.blocking,
+                    "review": row.review,
+                    "clean_smells": row.clean_smells,
+                }))
+                .collect::<Vec<_>>(),
             "smells": diagnostics
                 .smells
                 .iter()
@@ -1342,6 +1601,7 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
                     "path": row.path,
                     "blocking": row.blocking,
                     "review": row.review,
+                    "is_test": row.is_test,
                 }))
                 .collect::<Vec<_>>(),
         })
@@ -1350,6 +1610,10 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
         json!({
             "base_ref": burndown.base_ref,
             "base_commit": burndown.base_commit,
+            "commits_elapsed": burndown.commits_elapsed,
+            "days_elapsed": burndown.days_elapsed,
+            "historical_checkpoint": burndown.historical_checkpoint,
+            "trend": burn_rate_trend(burndown),
             "base_score": burndown.base_score,
             "current_score": burndown.current_score,
             "score_delta": burndown.score_delta,
@@ -1530,8 +1794,92 @@ fn append_diagnostics_table(output: &mut String, diagnostics: &Diagnostics, pale
         hidden_estimates_note(diagnostics.estimated_crap_hidden),
         smells_matched(diagnostics),
     );
+    let (blocking_penalty, review_penalty) = health_score_penalties(
+        diagnostics.scanned_files,
+        diagnostics.blocking_findings,
+        diagnostics.review_signals,
+    );
+    let _ = writeln!(
+        output,
+        "  {}",
+        palette.paint(
+            "2",
+            &format!(
+                "Score formula: 100 base - {blocking_penalty} blocking - {review_penalty} review (75+ Great, 50-74 Needs work, <50 Critical)"
+            ),
+        ),
+    );
+    append_categories_section(
+        output,
+        &diagnostics.categories,
+        diagnostics.smells.is_empty(),
+        palette,
+    );
     append_smells_section(output, &diagnostics.smells, palette);
     append_hotspots_section(output, &diagnostics.hotspots, palette);
+}
+
+fn category_label(category: &str) -> &str {
+    match category {
+        "bloaters" => "Bloaters",
+        "object-orientation-abusers" => "OO Abusers",
+        "change-preventers" => "Change Preventers",
+        "dispensables" => "Dispensables",
+        "couplers" => "Couplers",
+        other => other,
+    }
+}
+
+fn category_clean_note(row: &CategorySummary, palette: Palette) -> String {
+    if row.active_smells == 0 {
+        return palette.paint("32", "all clean");
+    }
+    if row.clean_smells.is_empty() {
+        return palette.paint("33", "0 clean");
+    }
+    palette.paint("2", &format!("clean: {}", row.clean_smells.join(", ")))
+}
+
+fn append_categories_section(
+    output: &mut String,
+    categories: &[CategorySummary],
+    all_clean: bool,
+    palette: Palette,
+) {
+    if categories.is_empty() {
+        return;
+    }
+    let width = categories
+        .iter()
+        .map(|row| category_label(&row.category).len())
+        .max()
+        .unwrap_or(0);
+    let _ = writeln!(
+        output,
+        "\n{}",
+        palette.paint("1", "By Category (applicable smells)")
+    );
+    for row in categories {
+        let label = category_label(&row.category);
+        let ratio = format!("{}/{} active", row.active_smells, row.total_smells);
+        let ratio_styled = if row.active_smells == 0 {
+            palette.paint("32", &format!("{ratio:<11}"))
+        } else {
+            palette.paint("33", &format!("{ratio:<11}"))
+        };
+        let _ = writeln!(
+            output,
+            "  {label:<width$}  {ratio_styled}  {}",
+            category_clean_note(row, palette)
+        );
+    }
+    if all_clean {
+        let _ = writeln!(
+            output,
+            "  {}",
+            palette.paint("32", "All applicable smells are clean.")
+        );
+    }
 }
 
 /// Names the CRAP estimates the table hides, so the review count reconciles with
@@ -1599,13 +1947,22 @@ fn append_smells_section(output: &mut String, smells: &[SmellDiagnostic], palett
     }
 }
 
+fn hotspot_display_name(row: &HotspotFile) -> String {
+    if row.is_test {
+        format!("{} (test)", row.path)
+    } else {
+        row.path.clone()
+    }
+}
+
 fn append_hotspots_section(output: &mut String, hotspots: &[HotspotFile], palette: Palette) {
     if hotspots.is_empty() {
         return;
     }
-    let file_width = hotspots
+    let names: Vec<String> = hotspots.iter().map(hotspot_display_name).collect();
+    let file_width = names
         .iter()
-        .map(|row| row.path.len())
+        .map(String::len)
         .max()
         .unwrap_or(0)
         .max("File".len());
@@ -1621,22 +1978,109 @@ fn append_hotspots_section(output: &mut String, hotspots: &[HotspotFile], palett
             ),
         ),
     );
-    for row in hotspots {
+    for (row, display_name) in hotspots.iter().zip(&names) {
         let _ = writeln!(
             output,
             "  {:<file_width$}  {}  {}",
-            row.path,
+            display_name,
             palette.count(row.blocking, 8, "1;31"),
             palette.count(row.review, 6, "33"),
         );
     }
 }
 
+pub(crate) fn burn_rate_trend(burndown: &Burndown) -> &'static str {
+    if burndown.blocking_delta < 0 || (burndown.blocking_delta == 0 && burndown.review_delta < 0) {
+        "Improving"
+    } else if burndown.blocking_delta > 0 || burndown.review_delta > 0 {
+        "Growing debt"
+    } else {
+        "Holding steady"
+    }
+}
+
+fn burn_rate_span(burndown: &Burndown) -> String {
+    if burndown.commits_elapsed == 0 {
+        return "in uncommitted changes".into();
+    }
+    let noun = if burndown.commits_elapsed == 1 {
+        "commit"
+    } else {
+        "commits"
+    };
+    if burndown.days_elapsed > 0 {
+        format!(
+            "across {} {noun} ({}d)",
+            burndown.commits_elapsed, burndown.days_elapsed
+        )
+    } else {
+        format!("across {} {noun}", burndown.commits_elapsed)
+    }
+}
+
+fn format_tenths(tenths: usize) -> String {
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+fn burn_rate_pace(burndown: &Burndown) -> String {
+    if burndown.commits_elapsed == 0 || burndown.blocking_delta == 0 {
+        return String::new();
+    }
+    let commits = burndown.commits_elapsed;
+    let abs_delta = burndown.blocking_delta.unsigned_abs();
+    let per_commit_tenths = (abs_delta.saturating_mul(10) + commits / 2) / commits;
+    let direction = if burndown.blocking_delta < 0 {
+        "burned"
+    } else {
+        "added"
+    };
+    let mut pace = format!(
+        " · ~{} blockers {direction}/commit",
+        format_tenths(per_commit_tenths)
+    );
+    if burndown.days_elapsed >= 3 {
+        let days = burndown.days_elapsed;
+        let per_week_tenths = (abs_delta.saturating_mul(70) + days / 2) / days;
+        let _ = write!(pace, " (~{}/week)", format_tenths(per_week_tenths));
+    }
+    if burndown.blocking_delta < 0 && burndown.current_blocking > 0 {
+        let remaining = burndown
+            .current_blocking
+            .saturating_mul(commits)
+            .div_ceil(abs_delta);
+        let _ = write!(pace, " · ~{remaining} commits to 0 blockers at this pace");
+    }
+    pace
+}
+
+fn format_burn_rate_line(burndown: &Burndown, palette: Palette) -> String {
+    let trend = burn_rate_trend(burndown);
+    let trend_color = match trend {
+        "Improving" => "32",
+        "Growing debt" => "31",
+        _ => "2",
+    };
+    let span = burn_rate_span(burndown);
+    if burndown.blocking_delta == 0 && burndown.review_delta == 0 {
+        return format!(
+            "Trend: {} · no net smell change {span}",
+            palette.paint(trend_color, trend)
+        );
+    }
+    format!(
+        "Trend: {} · {:+} blockers, {:+} review {span}{}",
+        palette.paint(trend_color, trend),
+        burndown.blocking_delta,
+        burndown.review_delta,
+        burn_rate_pace(burndown)
+    )
+}
+
 fn append_burndown_table(output: &mut String, burndown: &Burndown, palette: Palette) {
     let short_commit: String = burndown.base_commit.chars().take(7).collect();
     let _ = write!(
         output,
-        "\n{}\n  Score: {} -> {} ({}) · Blockers: {} -> {} ({}) · Review: {} -> {} ({}) · Ignored: {} -> {} ({})\n",
+        "\n{}\n  Score: {} -> {} ({}) · Blockers: {} -> {} ({}) · Review: {} -> {} ({}) · Ignored: {} -> {} ({})\n  {}\n",
         palette.paint(
             "1",
             &format!("Burndown since {} ({short_commit})", burndown.base_ref),
@@ -1653,6 +2097,7 @@ fn append_burndown_table(output: &mut String, burndown: &Burndown, palette: Pale
         burndown.base_ignored,
         burndown.current_ignored,
         palette.delta(burndown.ignored_delta, 0, false),
+        format_burn_rate_line(burndown, palette),
     );
     if burndown.smell_deltas.is_empty() {
         return;
@@ -1852,6 +2297,7 @@ mod tests {
             total_smells: 23,
             not_applicable_smells: 0,
             estimated_crap_hidden: 0,
+            categories: Vec::new(),
             smells: Vec::new(),
             hotspots: Vec::new(),
         };
@@ -1871,7 +2317,7 @@ mod tests {
             check(
                 "gitignore",
                 Status::Warn,
-                "smells-report.json not ignored; add it to .gitignore so scan output is never committed"
+                "smells-report.json not ignored; run `smells init` or add it to .gitignore so scan output is never committed"
             )
         );
         let all = GENERATED_ARTIFACTS.map(str::to_owned);
@@ -2048,6 +2494,7 @@ mod tests {
                 total_smells: 23,
                 not_applicable_smells: 0,
                 estimated_crap_hidden: 0,
+                categories: Vec::new(),
                 smells: vec![
                     SmellDiagnostic {
                         smell: "Dead Code".into(),
@@ -2068,6 +2515,7 @@ mod tests {
                     path: "src/lib.rs".into(),
                     blocking: 2,
                     review: 4,
+                    is_test: false,
                 }],
             }),
             burndown: None,
@@ -2120,6 +2568,7 @@ mod tests {
                 total_smells: 23,
                 not_applicable_smells: 0,
                 estimated_crap_hidden: 0,
+                categories: Vec::new(),
                 smells: Vec::new(),
                 hotspots: Vec::new(),
             }),
@@ -2152,6 +2601,7 @@ mod tests {
             total_smells: 23,
             not_applicable_smells: 0,
             estimated_crap_hidden: 0,
+            categories: Vec::new(),
             smells: vec![
                 SmellDiagnostic {
                     smell: "Long Method".into(),
@@ -2195,6 +2645,7 @@ mod tests {
             total_smells: 23,
             not_applicable_smells: 0,
             estimated_crap_hidden: 0,
+            categories: Vec::new(),
             smells: vec![
                 SmellDiagnostic {
                     smell: "Long Method".into(),
@@ -2466,8 +2917,8 @@ mod tests {
                 "AGENTS.md present",
                 "CLAUDE.md not present",
                 "CODEOWNERS assigns backend/quality-policy.json to @team",
-                "smells-findings.log and smells-report.json not ignored; add them to .gitignore so scan output is never committed",
-                "no pre-commit hook runs smells; add `smells check --staged --base HEAD` (see the smells README pre-commit section)",
+                "smells-findings.log and smells-report.json not ignored; run `smells init` or add them to .gitignore so scan output is never committed",
+                "no pre-commit hook runs smells; run `smells init --hook` to install `smells check --staged --base HEAD`",
             ]
         );
         fs::write(
@@ -2547,9 +2998,17 @@ mod tests {
         fs::create_dir_all(&empty).unwrap();
         let steps = missing_policy_steps(&empty);
         assert_eq!(steps.len(), 3);
-        assert!(steps[0].starts_with("for Rust code: curl "), "{steps:?}");
-        assert!(steps[1].ends_with("/examples/python-quality-policy.json"));
-        assert!(steps[2].starts_with("for TypeScript code: curl "));
+        assert!(
+            steps[0].starts_with("for Rust code: smells init --path ")
+                && steps[0].ends_with("--rule-pack rust-v1"),
+            "{steps:?}"
+        );
+        assert!(steps[1].ends_with("--rule-pack python-v1"), "{steps:?}");
+        assert!(
+            steps[2].starts_with("for TypeScript code: smells init --path ")
+                && steps[2].ends_with("--rule-pack typescript-v1"),
+            "{steps:?}"
+        );
         fs::write(empty.join("smells-policy.json"), "{}").unwrap();
         assert!(missing_policy_steps(&empty).is_empty());
 
@@ -2581,7 +3040,8 @@ mod tests {
         assert_eq!(
             missing_policy_hint(&monorepo),
             format!(
-                "no single starter policy fits this folder, but it holds api (rust-v1), web (typescript-v1); run `smells doctor --path {}` to set one up",
+                "no single starter policy fits this folder, but it holds api (rust-v1), web (typescript-v1); run `smells init --path {}` or `smells doctor --path {}` to set one up",
+                monorepo.join("api").display(),
                 monorepo.join("api").display()
             )
         );
@@ -2595,44 +3055,41 @@ mod tests {
     }
 
     #[test]
-    fn starter_policy_hints_and_next_steps_name_the_exact_commands() {
+    fn starter_policy_hints_name_init_commands() {
         let base_dir =
             std::env::temp_dir().join(format!("smells-doctor-hints-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base_dir);
-        for (manifest, file) in [
-            ("Cargo.toml", "/examples/quality-policy.json"),
-            ("pyproject.toml", "/examples/python-quality-policy.json"),
-            ("package.json", "/examples/typescript-quality-policy.json"),
+        for (manifest, pack) in [
+            ("Cargo.toml", "rust-v1"),
+            ("pyproject.toml", "python-v1"),
+            ("package.json", "typescript-v1"),
         ] {
             let dir = base_dir.join(manifest);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(manifest), "").unwrap();
             let hint = missing_policy_hint(&dir);
-            let target = dir.join("quality-policy.json");
             assert!(
-                hint.contains(&format!("curl -fsSLo {} ", target.display())),
+                hint.contains(&format!("smells init --path {}", dir.display())),
                 "{hint}"
             );
-            assert!(
-                hint.contains(&format!("/v{}{file}`", env!("CARGO_PKG_VERSION"))),
-                "{hint}"
-            );
+            assert!(hint.contains(pack), "{hint}");
         }
         let unknown = base_dir.join("unknown");
         fs::create_dir_all(&unknown).unwrap();
         assert_eq!(
             missing_policy_hint(&unknown),
-            "pass --policy FILE, or run `smells doctor` to see the starter policies"
+            "run `smells init --rule-pack rust-v1|python-v1|typescript-v1`, pass --policy FILE, or run `smells doctor`"
         );
         let _ = fs::remove_dir_all(&base_dir);
+    }
 
-        let built_in = ResolvedPolicy::BuiltIn {
-            rule_pack: "python-v1",
-            text: "",
-        };
-        let burndown = Burndown {
-            base_ref: "origin/main".into(),
+    fn empty_burndown(base_ref: &str, historical_checkpoint: bool) -> Burndown {
+        Burndown {
+            base_ref: base_ref.into(),
             base_commit: String::new(),
+            commits_elapsed: 0,
+            days_elapsed: 0,
+            historical_checkpoint,
             base_score: 0,
             current_score: 0,
             score_delta: 0,
@@ -2646,33 +3103,69 @@ mod tests {
             current_ignored: 0,
             ignored_delta: 0,
             smell_deltas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn next_steps_include_init_base_and_coverage_when_needed() {
+        let built_in = ResolvedPolicy::BuiltIn {
+            rule_pack: "python-v1",
+            text: "",
         };
+        let burndown = empty_burndown("origin/main", false);
         assert_eq!(
-            next_steps(Path::new("."), &built_in, Some(&burndown), &[]),
+            next_steps(Path::new("."), &built_in, Some(&burndown), None, &[]),
             vec![
-                format!(
-                    "curl -fsSLo ./quality-policy.json https://raw.githubusercontent.com/mindful-time/smells/v{}/examples/python-quality-policy.json",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                "smells init".to_string(),
                 "smells check --base origin/main".to_string(),
             ]
         );
+        assert_eq!(
+            next_steps(
+                Path::new("."),
+                &built_in,
+                Some(&burndown),
+                Some("lcov.info"),
+                &[]
+            ),
+            vec![
+                "smells init".to_string(),
+                "smells check --base origin/main --coverage lcov.info".to_string(),
+            ]
+        );
+        let historical = empty_burndown("HEAD~5", true);
         let file = ResolvedPolicy::File(PathBuf::from("app/quality-policy.json"));
+        assert_eq!(
+            next_steps(
+                Path::new("app"),
+                &file,
+                Some(&historical),
+                Some("lcov.info"),
+                &[]
+            ),
+            vec!["smells check --path app".to_string()]
+        );
         let scan_error = [check("scan", Status::Error, "1 scan error(s)")];
-        let blocked = next_steps(Path::new("."), &built_in, Some(&burndown), &scan_error);
+        let blocked = next_steps(
+            Path::new("."),
+            &built_in,
+            Some(&historical),
+            None,
+            &scan_error,
+        );
         assert_eq!(blocked.len(), 2);
-        assert!(blocked[0].starts_with("curl "));
+        assert_eq!(blocked[0], "smells init");
         assert!(blocked[1].contains("exclude_directories"), "{blocked:?}");
         let base_error = [check("base_ref", Status::Error, "unknown revision")];
         assert_eq!(
-            next_steps(Path::new("app"), &file, None, &base_error),
+            next_steps(Path::new("app"), &file, None, None, &base_error),
             vec!["fix the errors above, then rerun smells doctor".to_string()]
         );
-        let steps = next_steps(Path::new("app"), &file, None, &[]);
+        let steps = next_steps(Path::new("app"), &file, None, None, &[]);
         assert_eq!(steps, vec!["smells check --path app".to_string()]);
         let named = ResolvedPolicy::File(PathBuf::from("my app/smells-policy.json"));
         assert_eq!(
-            next_steps(Path::new("my app"), &named, Some(&burndown), &[]),
+            next_steps(Path::new("my app"), &named, Some(&burndown), None, &[]),
             vec![
                 "smells check --path 'my app' --policy 'my app/smells-policy.json' --base origin/main"
                     .to_string()
@@ -2690,5 +3183,348 @@ mod tests {
             to_json(&report)["next_steps"],
             json!(["smells check --path app"])
         );
+    }
+
+    #[test]
+    fn burn_rate_helpers_report_improving_steady_growing_and_runway() {
+        let mut burndown = Burndown {
+            base_ref: "HEAD~10".into(),
+            base_commit: "1234567890".into(),
+            commits_elapsed: 10,
+            days_elapsed: 7,
+            historical_checkpoint: true,
+            base_score: 60,
+            current_score: 80,
+            score_delta: 20,
+            base_blocking: 4,
+            current_blocking: 1,
+            blocking_delta: -3,
+            base_review: 5,
+            current_review: 3,
+            review_delta: -2,
+            base_ignored: 0,
+            current_ignored: 0,
+            ignored_delta: 0,
+            smell_deltas: Vec::new(),
+        };
+        let plain = Palette { color: false };
+        assert_eq!(burn_rate_trend(&burndown), "Improving");
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Improving · -3 blockers, -2 review across 10 commits (7d) · ~0.3 blockers burned/commit (~3.0/week) · ~4 commits to 0 blockers at this pace"
+        );
+        assert!(
+            format_burn_rate_line(&burndown, Palette { color: true })
+                .contains("\x1b[32mImproving\x1b[0m")
+        );
+
+        burndown.blocking_delta = 2;
+        burndown.review_delta = 1;
+        burndown.days_elapsed = 0;
+        burndown.commits_elapsed = 1;
+        assert_eq!(burn_rate_trend(&burndown), "Growing debt");
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Growing debt · +2 blockers, +1 review across 1 commit · ~2.0 blockers added/commit"
+        );
+        assert!(
+            format_burn_rate_line(&burndown, Palette { color: true })
+                .contains("\x1b[31mGrowing debt\x1b[0m")
+        );
+
+        // Zero remaining blockers omits the commits-to-zero runway; days=4 tests rounding half-up.
+        burndown.blocking_delta = -1;
+        burndown.current_blocking = 0;
+        burndown.review_delta = 0;
+        burndown.commits_elapsed = 2;
+        burndown.days_elapsed = 4;
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Improving · -1 blockers, +0 review across 2 commits (4d) · ~0.5 blockers burned/commit (~1.8/week)"
+        );
+
+        burndown.blocking_delta = 0;
+        burndown.review_delta = 0;
+        burndown.commits_elapsed = 0;
+        assert_eq!(burn_rate_trend(&burndown), "Holding steady");
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Holding steady · no net smell change in uncommitted changes"
+        );
+
+        burndown.review_delta = -1;
+        assert_eq!(burn_rate_trend(&burndown), "Improving");
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Improving · +0 blockers, -1 review in uncommitted changes"
+        );
+        burndown.review_delta = 1;
+        assert_eq!(burn_rate_trend(&burndown), "Growing debt");
+        burndown.blocking_delta = 1;
+        burndown.review_delta = 0;
+        assert_eq!(burn_rate_trend(&burndown), "Growing debt");
+    }
+
+    #[test]
+    fn hotspots_rank_production_files_before_tests_and_tag_test_files() {
+        let make = |path: &'static str, blocking: bool| FindingSignal {
+            smell: "Long Method",
+            category: "bloaters",
+            path,
+            blocking,
+            ignored: false,
+        };
+        let signals = vec![
+            make("tests/integration.rs", true),
+            make("tests/integration.rs", true),
+            make("tests/integration.rs", true),
+            make("src/orders.rs", false),
+        ];
+        let hotspots = summarize_hotspots(&signals);
+        assert_eq!(hotspots[0].path, "src/orders.rs");
+        assert!(!hotspots[0].is_test);
+        assert_eq!(hotspots[1].path, "tests/integration.rs");
+        assert!(hotspots[1].is_test);
+        let mut rendered = String::new();
+        append_hotspots_section(&mut rendered, &hotspots, Palette { color: false });
+        assert!(rendered.contains("src/orders.rs"), "{rendered}");
+        assert!(
+            rendered.contains("tests/integration.rs (test)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn category_scorecard_lists_clean_smells_and_handles_all_clean_repos() {
+        let categories = vec![
+            CategorySummary {
+                category: "bloaters".into(),
+                active_smells: 1,
+                total_smells: 2,
+                blocking: 1,
+                review: 0,
+                clean_smells: vec!["Large Class".into()],
+            },
+            CategorySummary {
+                category: "object-orientation-abusers".into(),
+                active_smells: 0,
+                total_smells: 2,
+                blocking: 0,
+                review: 0,
+                clean_smells: vec!["Switch Statements".into(), "Temporary Field".into()],
+            },
+            CategorySummary {
+                category: "change-preventers".into(),
+                active_smells: 1,
+                total_smells: 1,
+                blocking: 0,
+                review: 1,
+                clean_smells: Vec::new(),
+            },
+            CategorySummary {
+                category: "couplers".into(),
+                active_smells: 0,
+                total_smells: 1,
+                blocking: 0,
+                review: 0,
+                clean_smells: vec!["Feature Envy".into()],
+            },
+            CategorySummary {
+                category: "custom_cat".into(),
+                active_smells: 0,
+                total_smells: 1,
+                blocking: 0,
+                review: 0,
+                clean_smells: vec!["Custom".into()],
+            },
+        ];
+        let mut table = String::new();
+        append_categories_section(&mut table, &categories, false, Palette { color: false });
+        assert!(table.contains("By Category (applicable smells)"), "{table}");
+        assert!(
+            table.contains("Bloaters           1/2 active   clean: Large Class"),
+            "{table}"
+        );
+        assert!(
+            table.contains("OO Abusers         0/2 active   all clean"),
+            "{table}"
+        );
+        assert!(
+            table.contains("Change Preventers  1/1 active   0 clean"),
+            "{table}"
+        );
+        assert!(
+            table.contains("Couplers           0/1 active   all clean"),
+            "{table}"
+        );
+        assert!(
+            table.contains("custom_cat         0/1 active   all clean"),
+            "{table}"
+        );
+        assert!(!table.contains("All applicable smells are clean."));
+
+        let mut clean_table = String::new();
+        append_categories_section(
+            &mut clean_table,
+            &categories[1..2],
+            true,
+            Palette { color: false },
+        );
+        assert!(clean_table.contains("All applicable smells are clean."));
+        assert_eq!(category_label("dispensables"), "Dispensables");
+        let mut colored = String::new();
+        append_categories_section(
+            &mut colored,
+            &categories[..2],
+            false,
+            Palette { color: true },
+        );
+        assert!(colored.contains("\x1b[33m1/2 active"), "{colored}");
+        assert!(colored.contains("\x1b[32m0/2 active"), "{colored}");
+        assert!(starter_policy_by_pack("rust-v1").is_some());
+        assert!(starter_policy_by_pack("python-v1").is_some());
+        assert!(starter_policy_by_pack("typescript-v1").is_some());
+        assert!(starter_policy_by_pack("unknown").is_none());
+    }
+
+    #[test]
+    fn build_category_summary_and_order_count_totals_and_append_unknown_categories() {
+        let diag = SmellDiagnostic {
+            smell: "Long Method".into(),
+            category: "bloaters".into(),
+            blocking: 2,
+            ignored: 0,
+            review: 3,
+        };
+        let active_by_smell = BTreeMap::from([("Long Method", &diag)]);
+        let summary = build_category_summary(
+            "bloaters",
+            &["Long Method", "Large Class"],
+            &active_by_smell,
+        );
+        assert_eq!(summary.active_smells, 1);
+        assert_eq!(summary.total_smells, 2);
+        assert_eq!(summary.blocking, 2);
+        assert_eq!(summary.review, 3);
+        assert_eq!(summary.clean_smells, vec!["Large Class"]);
+
+        let grouped = BTreeMap::from([
+            ("bloaters", vec!["Long Method"]),
+            ("extra-cat", vec!["Custom Smell"]),
+        ]);
+        assert_eq!(
+            ordered_category_keys(&grouped),
+            vec!["bloaters", "extra-cat"]
+        );
+    }
+
+    #[test]
+    fn git_burndown_target_and_distance_helpers_handle_clean_dirty_and_history() {
+        let dir =
+            std::env::temp_dir().join(format!("smells-doctor-git-dist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str], date: Option<&str>| {
+            let mut cmd = Command::new("git");
+            cmd.args(args).current_dir(&dir);
+            if let Some(ts) = date {
+                cmd.env("GIT_AUTHOR_DATE", ts).env("GIT_COMMITTER_DATE", ts);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "--quiet"], None);
+        git(&["config", "user.email", "test@example.com"], None);
+        git(&["config", "user.name", "Tester"], None);
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"d\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "fn dead_one() -> u8 { 1 }\n").unwrap();
+        git(&["add", "-A"], None);
+        git(
+            &["commit", "-q", "-m", "first"],
+            Some("2025-01-01T00:00:00Z"),
+        );
+
+        let sha1 = git_rev_parse(&dir, "HEAD").unwrap();
+        assert_eq!(sha1.len(), 40);
+        assert_eq!(git_rev_parse(&dir, "refs/heads/missing"), None);
+        assert_eq!(detect_default_base(&dir), None);
+        assert_eq!(detect_historical_checkpoint(&dir), None);
+        assert!(!git_working_tree_dirty(&dir));
+        assert_eq!(git_commit_distance(&dir, &sha1), (0, 0));
+        assert!(git_commit_timestamp(&dir, &sha1).unwrap() > 1_700_000_000);
+
+        // Dirty tree detected before second commit.
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        assert!(git_working_tree_dirty(&dir));
+        git(&["add", "-A"], None);
+        git(
+            &["commit", "-q", "-m", "second"],
+            Some("2025-01-06T12:00:00Z"),
+        );
+        let sha2 = git_rev_parse(&dir, "HEAD").unwrap();
+        assert_eq!(
+            detect_historical_checkpoint(&dir).as_deref(),
+            Some("HEAD~1")
+        );
+        assert_eq!(git_commit_distance(&dir, &sha1), (1, 5));
+        assert_eq!(git_commit_distance(&dir, &sha2), (0, 0));
+
+        // Clean checkout at origin/main falls back to historical checkpoint HEAD~1.
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"], None);
+        assert_eq!(detect_default_base(&dir), Some("origin/main"));
+        let clean_on_main = select_burndown_target(&dir, None).unwrap();
+        assert_eq!(clean_on_main.base_ref, "HEAD~1");
+        assert!(clean_on_main.historical_checkpoint);
+
+        // Dirty checkout at origin/main compares against origin/main.
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u8 { 2 }\n").unwrap();
+        let dirty_on_main = select_burndown_target(&dir, None).unwrap();
+        assert_eq!(dirty_on_main.base_ref, "origin/main");
+        assert!(!dirty_on_main.historical_checkpoint);
+
+        // Feature branch ahead of origin/main compares against origin/main.
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        git(&["update-ref", "refs/remotes/origin/main", &sha1], None);
+        let on_branch = select_burndown_target(&dir, None).unwrap();
+        assert_eq!(on_branch.base_ref, "origin/main");
+        assert!(!on_branch.historical_checkpoint);
+
+        // Full diagnose populates diagnostics (with 21 applicable Rust smells in categories),
+        // burndown, and next_steps.
+        let report = diagnose(&dir, None, None, None);
+        let diagnostics = report.diagnostics.as_ref().unwrap();
+        let total_applicable: usize = diagnostics
+            .categories
+            .iter()
+            .map(|cat| cat.total_smells)
+            .sum();
+        assert_eq!(total_applicable, 21);
+        let burndown = report.burndown.unwrap();
+        assert_eq!(burndown.base_ref, "origin/main");
+        assert_eq!(burndown.commits_elapsed, 1);
+        assert_eq!(burndown.days_elapsed, 5);
+        assert_eq!(burndown.blocking_delta, -1);
+        assert!(!report.next_steps.is_empty());
+
+        // Without Git history, diagnose_inputs stops before scanning.
+        let no_git =
+            std::env::temp_dir().join(format!("smells-doctor-nogit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&no_git);
+        fs::create_dir_all(no_git.join("src")).unwrap();
+        fs::write(
+            no_git.join("Cargo.toml"),
+            "[package]\nname=\"n\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(no_git.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+        let no_git_report = diagnose(&no_git, None, None, None);
+        assert!(no_git_report.diagnostics.is_none());
+        let _ = fs::remove_dir_all(&no_git);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
