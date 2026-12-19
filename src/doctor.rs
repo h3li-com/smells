@@ -411,8 +411,8 @@ fn git_commit_distance(root: &Path, base_commit: &str) -> (usize, usize) {
         git_commit_timestamp(root, base_commit),
         git_commit_timestamp(root, "HEAD"),
     ) {
-        (Some(base_ts), Some(head_ts)) if head_ts > base_ts => {
-            usize::try_from((head_ts - base_ts) / 86_400).unwrap_or(usize::MAX)
+        (Some(base_ts), Some(head_ts)) => {
+            usize::try_from(head_ts.saturating_sub(base_ts) / 86_400).unwrap_or(usize::MAX)
         }
         _ => 0,
     };
@@ -2023,17 +2023,17 @@ fn format_tenths(tenths: usize) -> String {
 }
 
 fn burn_rate_pace(burndown: &Burndown) -> String {
-    if burndown.commits_elapsed == 0 || burndown.blocking_delta == 0 {
+    if burndown.commits_elapsed == 0 {
         return String::new();
     }
+    let (direction, burned) = match burndown.blocking_delta.cmp(&0) {
+        std::cmp::Ordering::Less => ("burned", true),
+        std::cmp::Ordering::Greater => ("added", false),
+        std::cmp::Ordering::Equal => return String::new(),
+    };
     let commits = burndown.commits_elapsed;
     let abs_delta = burndown.blocking_delta.unsigned_abs();
     let per_commit_tenths = (abs_delta.saturating_mul(10) + commits / 2) / commits;
-    let direction = if burndown.blocking_delta < 0 {
-        "burned"
-    } else {
-        "added"
-    };
     let mut pace = format!(
         " · ~{} blockers {direction}/commit",
         format_tenths(per_commit_tenths)
@@ -2043,7 +2043,7 @@ fn burn_rate_pace(burndown: &Burndown) -> String {
         let per_week_tenths = (abs_delta.saturating_mul(70) + days / 2) / days;
         let _ = write!(pace, " (~{}/week)", format_tenths(per_week_tenths));
     }
-    if burndown.blocking_delta < 0 && burndown.current_blocking > 0 {
+    if burned && burndown.current_blocking > 0 {
         let remaining = burndown
             .current_blocking
             .saturating_mul(commits)
@@ -3257,6 +3257,12 @@ mod tests {
         assert_eq!(
             format_burn_rate_line(&burndown, plain),
             "Trend: Improving · +0 blockers, -1 review in uncommitted changes"
+        );
+        burndown.commits_elapsed = 2;
+        burndown.days_elapsed = 0;
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Improving · +0 blockers, -1 review across 2 commits"
         );
         burndown.review_delta = 1;
         assert_eq!(burn_rate_trend(&burndown), "Growing debt");
