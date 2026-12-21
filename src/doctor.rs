@@ -1138,8 +1138,7 @@ fn seed_burn_rate_ledger(
     if let Some(base) = maturation.or(burndown)
         && !base.base_commit.is_empty()
     {
-        let is_adoption =
-            maturation.is_some() || adoption_commit == Some(base.base_commit.as_str());
+        let is_adoption = adoption_commit == Some(base.base_commit.as_str());
         let snapshot = crate::burn_rate::BurnRateSnapshot {
             commit: base.base_commit.clone(),
             commit_timestamp: git_commit_timestamp(root, &base.base_commit).unwrap_or(0),
