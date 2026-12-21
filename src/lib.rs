@@ -4,6 +4,7 @@
 //! stays a thin wrapper that owns process concerns such as the exit code.
 
 mod adapters;
+mod burn_rate;
 mod catalog;
 mod collectors;
 mod core;

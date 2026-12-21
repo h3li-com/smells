@@ -17,6 +17,8 @@ pub(crate) struct RatchetSummary {
     pub candidate_blockers: usize,
     pub regressed_blockers: usize,
     pub legacy_within_envelope: usize,
+    /// Review findings in the reference snapshot before filtering.
+    pub reference_review: usize,
     /// Review findings whose rule, path and symbol already matched in the reference.
     pub legacy_review: usize,
     #[serde(skip)]
@@ -329,6 +331,7 @@ pub(crate) fn apply_ratchet(
         }
     }
     let legacy_within_envelope = candidate_blockers.saturating_sub(regressed.len());
+    let reference_review = reference_report.map_or(0, |report| report.summary.review_signals);
     let legacy_review_keys = legacy_review_keys(reference_report, candidate_report);
     let legacy_review = candidate_report
         .evidence
@@ -351,6 +354,7 @@ pub(crate) fn apply_ratchet(
         candidate_blockers,
         regressed_blockers: regressed.len(),
         legacy_within_envelope,
+        reference_review,
         legacy_review,
         legacy_review_keys,
         burndown_delta: candidate_blockers.cast_signed() - reference_blockers.cast_signed(),

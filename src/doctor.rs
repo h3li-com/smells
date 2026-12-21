@@ -78,6 +78,7 @@ pub(crate) struct DoctorReport {
     pub checks: Vec<Check>,
     pub diagnostics: Option<Diagnostics>,
     pub burndown: Option<Burndown>,
+    pub maturation: Option<Burndown>,
     /// Commands to run next, in order; empty when an error must be fixed first.
     pub next_steps: Vec<String>,
 }
@@ -333,7 +334,7 @@ fn infer_starter_policy(root: &Path) -> Result<ResolvedPolicy, String> {
     }
 }
 
-fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
+pub(crate) fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
     let output = Command::new("git")
         .args([
             "-C",
@@ -377,7 +378,62 @@ fn detect_historical_checkpoint(root: &Path) -> Option<String> {
     (count >= 2).then(|| format!("HEAD~{}", count - 1))
 }
 
-fn git_commit_timestamp(root: &Path, rev: &str) -> Option<u64> {
+fn git_first_policy_commit(root: &Path, policy_path: &Path) -> Option<String> {
+    let rel = relative_policy_path(root, policy_path);
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "log",
+            "--diff-filter=A",
+            "--reverse",
+            "--format=%H",
+            "--",
+            &rel,
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(|line| line.trim().to_owned())
+}
+
+fn git_root_commit(root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-list",
+            "--max-parents=0",
+            "--first-parent",
+            "HEAD",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(|line| line.trim().to_owned())
+}
+
+fn detect_adoption_commit(root: &Path, policy_source: &ResolvedPolicy) -> Option<String> {
+    if let ResolvedPolicy::File(path) = policy_source
+        && let Some(commit) = git_first_policy_commit(root, path)
+    {
+        return Some(commit);
+    }
+    if let Some(ledger) = crate::burn_rate::ledger_path(root)
+        && let Some(first) = crate::burn_rate::load_ledger(&ledger).into_iter().next()
+    {
+        return Some(first.commit);
+    }
+    git_root_commit(root)
+}
+
+pub(crate) fn git_commit_timestamp(root: &Path, rev: &str) -> Option<u64> {
     let output = Command::new("git")
         .args([
             "-C",
@@ -393,7 +449,7 @@ fn git_commit_timestamp(root: &Path, rev: &str) -> Option<u64> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
-fn git_commit_distance(root: &Path, base_commit: &str) -> (usize, usize) {
+pub(crate) fn git_commit_distance(root: &Path, base_commit: &str) -> (usize, usize) {
     let range = format!("{base_commit}..HEAD");
     let commits = Command::new("git")
         .args(["-C", &root.to_string_lossy(), "rev-list", "--count", &range])
@@ -433,7 +489,7 @@ pub(crate) fn diagnose(
         Ok(ResolvedPolicy::File(path)) => path.clone(),
         _ => root.join("quality-policy.json"),
     };
-    let (diagnostics, burndown, coverage_file) = match &resolved {
+    let (diagnostics, burndown, maturation, coverage_file) = match &resolved {
         Ok(policy_source) => {
             let options = InputOptions {
                 coverage_path,
@@ -443,7 +499,7 @@ pub(crate) fn diagnose(
         }
         Err(error) => {
             checks.push(check("policy", Status::Error, error));
-            (None, None, None)
+            (None, None, None, None)
         }
     };
     append_governance_checks(root, &policy_file, &mut checks);
@@ -462,6 +518,7 @@ pub(crate) fn diagnose(
         checks,
         diagnostics,
         burndown,
+        maturation,
         next_steps,
     }
 }
@@ -817,7 +874,12 @@ fn diagnose_inputs(
     policy_source: &ResolvedPolicy,
     options: InputOptions<'_>,
     checks: &mut Vec<Check>,
-) -> (Option<Diagnostics>, Option<Burndown>, Option<String>) {
+) -> (
+    Option<Diagnostics>,
+    Option<Burndown>,
+    Option<Burndown>,
+    Option<String>,
+) {
     let captured = match policy_source {
         ResolvedPolicy::File(path) => input::working_tree(root, path, &SelectionOptions::default()),
         ResolvedPolicy::BuiltIn { text, .. } => {
@@ -828,7 +890,7 @@ fn diagnose_inputs(
         Ok(captured) => captured,
         Err(error) => {
             checks.push(check("policy", Status::Error, error));
-            return (None, None, None);
+            return (None, None, None, None);
         }
     };
     checks.push(policy_check(policy_source, &captured));
@@ -839,10 +901,10 @@ fn diagnose_inputs(
         &captured.registry,
     )));
     if exit_code(checks) != 0 {
-        return (None, None, coverage_file);
+        return (None, None, None, coverage_file);
     }
     let Some(report) = diagnose_scan(&captured, checks) else {
-        return (None, None, coverage_file);
+        return (None, None, None, coverage_file);
     };
     let diagnostics = diagnostics_from_report(&report, CrapView::Measured);
     checks.push(coverage_check(
@@ -852,7 +914,25 @@ fn diagnose_inputs(
     ));
     let comparable = diagnostics_from_report(&report, CrapView::Comparable);
     let burndown = run_burndown(root, policy_source, options.base_ref, &comparable, checks);
-    (Some(diagnostics), burndown, coverage_file)
+    let adoption_commit = detect_adoption_commit(root, policy_source);
+    let maturation = run_maturation(
+        root,
+        policy_source,
+        adoption_commit.as_deref(),
+        burndown.as_ref().map(|entry| entry.base_commit.as_str()),
+        &comparable,
+        checks,
+    );
+    if exit_code(checks) == 0 {
+        seed_burn_rate_ledger(
+            root,
+            &diagnostics,
+            burndown.as_ref(),
+            maturation.as_ref(),
+            adoption_commit.as_deref(),
+        );
+    }
+    (Some(diagnostics), burndown, maturation, coverage_file)
 }
 
 /// Loads explicit or conventional LCOV into the captured input. A coverage file that is
@@ -904,6 +984,21 @@ fn measured_coverage_detail(file: &str, covered: usize, hidden: usize) -> String
     )
 }
 
+fn missing_coverage_detail(language: &str, hidden: usize) -> String {
+    let prefix = if hidden == 0 {
+        "no LCOV coverage found; CRAP scores (complex untested functions) assume 0% coverage"
+            .to_string()
+    } else {
+        format!(
+            "no LCOV coverage found; hid {hidden} non-blocking CRAP estimate(s) (CRAP = complex untested functions; assumes 0% coverage)"
+        )
+    };
+    format!(
+        "{prefix}. Run `{}` (doctor and check offer to run it at a terminal unless you pass --no-prompt or declined before) or pass --coverage FILE",
+        coverage_hint(language)
+    )
+}
+
 fn coverage_check(file: Option<&str>, captured: &CapturedInput, hidden: usize) -> Check {
     match (file, captured.input.coverage.as_ref()) {
         (Some(file), Some(coverage)) => check(
@@ -914,10 +1009,7 @@ fn coverage_check(file: Option<&str>, captured: &CapturedInput, hidden: usize) -
         _ => check(
             "coverage",
             Status::Warn,
-            format!(
-                "no LCOV coverage found; hid {hidden} non-blocking CRAP estimate(s) (CRAP = complex untested functions; assumes 0% coverage). Run `{}` (doctor and check offer to run it at a terminal unless you pass --no-prompt or declined before) or pass --coverage FILE",
-                coverage_hint(&captured.registry.language)
-            ),
+            missing_coverage_detail(&captured.registry.language, hidden),
         ),
     }
 }
@@ -954,7 +1046,7 @@ struct BurndownTarget {
     historical_checkpoint: bool,
 }
 
-fn git_working_tree_dirty(root: &Path) -> bool {
+pub(crate) fn git_working_tree_dirty(root: &Path) -> bool {
     Command::new("git")
         .args(["-C", &root.to_string_lossy(), "status", "--porcelain"])
         .output()
@@ -1011,6 +1103,69 @@ fn run_burndown(
 ) -> Option<Burndown> {
     let target = select_burndown_target(root, explicit_base)?;
     diagnose_burndown(root, policy_source, &target, current, checks)
+}
+
+fn run_maturation(
+    root: &Path,
+    policy_source: &ResolvedPolicy,
+    adoption_commit: Option<&str>,
+    burndown_commit: Option<&str>,
+    current: &Diagnostics,
+    checks: &mut Vec<Check>,
+) -> Option<Burndown> {
+    let adoption_sha = adoption_commit?;
+    let head = git_rev_parse(root, "HEAD")?;
+    if adoption_sha == head || burndown_commit == Some(adoption_sha) {
+        return None;
+    }
+    let target = BurndownTarget {
+        base_ref: adoption_sha.to_owned(),
+        strict: false,
+        historical_checkpoint: true,
+    };
+    let mut maturation = diagnose_burndown(root, policy_source, &target, current, checks)?;
+    maturation.base_ref = "adoption".into();
+    Some(maturation)
+}
+
+fn seed_burn_rate_ledger(
+    root: &Path,
+    diagnostics: &Diagnostics,
+    burndown: Option<&Burndown>,
+    maturation: Option<&Burndown>,
+    adoption_commit: Option<&str>,
+) {
+    if let Some(base) = maturation.or(burndown)
+        && !base.base_commit.is_empty()
+    {
+        let is_adoption = adoption_commit == Some(base.base_commit.as_str());
+        let snapshot = crate::burn_rate::BurnRateSnapshot {
+            commit: base.base_commit.clone(),
+            commit_timestamp: git_commit_timestamp(root, &base.base_commit).unwrap_or(0),
+            score: base.base_score,
+            scanned_files: diagnostics.scanned_files,
+            blocking: base.base_blocking,
+            review: base.base_review,
+            ignored: base.base_ignored,
+            is_adoption,
+        };
+        let _ = crate::burn_rate::record_snapshot(root, snapshot, is_adoption);
+    }
+    if !git_working_tree_dirty(root)
+        && let Some(head) = git_rev_parse(root, "HEAD")
+    {
+        let snapshot = crate::burn_rate::BurnRateSnapshot {
+            commit: head.clone(),
+            commit_timestamp: git_commit_timestamp(root, "HEAD").unwrap_or(0),
+            score: diagnostics.score,
+            scanned_files: diagnostics.scanned_files,
+            blocking: diagnostics.blocking_findings,
+            review: diagnostics.review_signals,
+            ignored: diagnostics.ignored_findings,
+            is_adoption: adoption_commit == Some(head.as_str()),
+        };
+        let _ = crate::burn_rate::record_snapshot(root, snapshot, true);
+    }
 }
 
 fn diagnose_burndown(
@@ -1549,6 +1704,49 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
+fn burndown_to_json(burndown: &Burndown) -> Value {
+    json!({
+        "base_ref": burndown.base_ref,
+        "base_commit": burndown.base_commit,
+        "commits_elapsed": burndown.commits_elapsed,
+        "days_elapsed": burndown.days_elapsed,
+        "historical_checkpoint": burndown.historical_checkpoint,
+        "trend": burn_rate_trend(burndown),
+        "base_score": burndown.base_score,
+        "current_score": burndown.current_score,
+        "score_delta": burndown.score_delta,
+        "base_blocking": burndown.base_blocking,
+        "current_blocking": burndown.current_blocking,
+        "blocking_delta": burndown.blocking_delta,
+        "blocking_percent_change": crate::burn_rate::percent_change(
+            burndown.base_blocking,
+            burndown.blocking_delta,
+        ),
+        "base_review": burndown.base_review,
+        "current_review": burndown.current_review,
+        "review_delta": burndown.review_delta,
+        "review_percent_change": crate::burn_rate::percent_change(
+            burndown.base_review,
+            burndown.review_delta,
+        ),
+        "base_ignored": burndown.base_ignored,
+        "current_ignored": burndown.current_ignored,
+        "ignored_delta": burndown.ignored_delta,
+        "smell_deltas": burndown
+            .smell_deltas
+            .iter()
+            .map(|row| json!({
+                "smell": row.smell,
+                "base_blocking": row.base_blocking,
+                "current_blocking": row.current_blocking,
+                "blocking_delta": row.blocking_delta,
+                "base_review": row.base_review,
+                "current_review": row.current_review,
+                "review_delta": row.review_delta,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
 /// Exit 2 when any check would make a scan incomplete; warnings are advisory.
 pub(crate) fn exit_code(checks: &[Check]) -> u8 {
     if checks.iter().any(|check| check.status == Status::Error) {
@@ -1606,41 +1804,8 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
                 .collect::<Vec<_>>(),
         })
     });
-    let burndown = report.burndown.as_ref().map(|burndown| {
-        json!({
-            "base_ref": burndown.base_ref,
-            "base_commit": burndown.base_commit,
-            "commits_elapsed": burndown.commits_elapsed,
-            "days_elapsed": burndown.days_elapsed,
-            "historical_checkpoint": burndown.historical_checkpoint,
-            "trend": burn_rate_trend(burndown),
-            "base_score": burndown.base_score,
-            "current_score": burndown.current_score,
-            "score_delta": burndown.score_delta,
-            "base_blocking": burndown.base_blocking,
-            "current_blocking": burndown.current_blocking,
-            "blocking_delta": burndown.blocking_delta,
-            "base_review": burndown.base_review,
-            "current_review": burndown.current_review,
-            "review_delta": burndown.review_delta,
-            "base_ignored": burndown.base_ignored,
-            "current_ignored": burndown.current_ignored,
-            "ignored_delta": burndown.ignored_delta,
-            "smell_deltas": burndown
-                .smell_deltas
-                .iter()
-                .map(|row| json!({
-                    "smell": row.smell,
-                    "base_blocking": row.base_blocking,
-                    "current_blocking": row.current_blocking,
-                    "blocking_delta": row.blocking_delta,
-                    "base_review": row.base_review,
-                    "current_review": row.current_review,
-                    "review_delta": row.review_delta,
-                }))
-                .collect::<Vec<_>>(),
-        })
-    });
+    let burndown = report.burndown.as_ref().map(burndown_to_json);
+    let maturation = report.maturation.as_ref().map(burndown_to_json);
     json!({
         "status": if exit_code(&report.checks) == 0 { "checks_passed" } else { "checks_failed" },
         "exit_code": exit_code(&report.checks),
@@ -1651,6 +1816,7 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
             .collect::<Vec<_>>(),
         "diagnostics": diagnostics,
         "burndown": burndown,
+        "maturation": maturation,
         "next_steps": report.next_steps,
     })
 }
@@ -1747,7 +1913,22 @@ pub(crate) fn to_table(report: &DoctorReport, color: bool) -> String {
         append_diagnostics_table(&mut output, diagnostics, palette);
     }
     if let Some(burndown) = &report.burndown {
-        append_burndown_table(&mut output, burndown, palette);
+        let short_commit: String = burndown.base_commit.chars().take(7).collect();
+        append_burndown_table(
+            &mut output,
+            &format!("Burndown since {} ({short_commit})", burndown.base_ref),
+            burndown,
+            palette,
+        );
+    }
+    if let Some(maturation) = &report.maturation {
+        let short_commit: String = maturation.base_commit.chars().take(7).collect();
+        append_burndown_table(
+            &mut output,
+            &format!("Maturation since adoption ({short_commit})"),
+            maturation,
+            palette,
+        );
     }
     append_next_steps(&mut output, &report.next_steps, palette);
     output
@@ -1990,67 +2171,7 @@ fn append_hotspots_section(output: &mut String, hotspots: &[HotspotFile], palett
 }
 
 pub(crate) fn burn_rate_trend(burndown: &Burndown) -> &'static str {
-    if burndown.blocking_delta < 0 || (burndown.blocking_delta == 0 && burndown.review_delta < 0) {
-        "Improving"
-    } else if burndown.blocking_delta > 0 || burndown.review_delta > 0 {
-        "Growing debt"
-    } else {
-        "Holding steady"
-    }
-}
-
-fn burn_rate_span(burndown: &Burndown) -> String {
-    if burndown.commits_elapsed == 0 {
-        return "in uncommitted changes".into();
-    }
-    let noun = if burndown.commits_elapsed == 1 {
-        "commit"
-    } else {
-        "commits"
-    };
-    if burndown.days_elapsed > 0 {
-        format!(
-            "across {} {noun} ({}d)",
-            burndown.commits_elapsed, burndown.days_elapsed
-        )
-    } else {
-        format!("across {} {noun}", burndown.commits_elapsed)
-    }
-}
-
-fn format_tenths(tenths: usize) -> String {
-    format!("{}.{}", tenths / 10, tenths % 10)
-}
-
-fn burn_rate_pace(burndown: &Burndown) -> String {
-    if burndown.commits_elapsed == 0 {
-        return String::new();
-    }
-    let (direction, burned) = match burndown.blocking_delta.cmp(&0) {
-        std::cmp::Ordering::Less => ("burned", true),
-        std::cmp::Ordering::Greater => ("added", false),
-        std::cmp::Ordering::Equal => return String::new(),
-    };
-    let commits = burndown.commits_elapsed;
-    let abs_delta = burndown.blocking_delta.unsigned_abs();
-    let per_commit_tenths = (abs_delta.saturating_mul(10) + commits / 2) / commits;
-    let mut pace = format!(
-        " · ~{} blockers {direction}/commit",
-        format_tenths(per_commit_tenths)
-    );
-    if burndown.days_elapsed >= 3 {
-        let days = burndown.days_elapsed;
-        let per_week_tenths = (abs_delta.saturating_mul(70) + days / 2) / days;
-        let _ = write!(pace, " (~{}/week)", format_tenths(per_week_tenths));
-    }
-    if burned && burndown.current_blocking > 0 {
-        let remaining = burndown
-            .current_blocking
-            .saturating_mul(commits)
-            .div_ceil(abs_delta);
-        let _ = write!(pace, " · ~{remaining} commits to 0 blockers at this pace");
-    }
-    pace
+    crate::burn_rate::trend_label(burndown.blocking_delta, burndown.review_delta)
 }
 
 fn format_burn_rate_line(burndown: &Burndown, palette: Palette) -> String {
@@ -2060,31 +2181,52 @@ fn format_burn_rate_line(burndown: &Burndown, palette: Palette) -> String {
         "Growing debt" => "31",
         _ => "2",
     };
-    let span = burn_rate_span(burndown);
+    let span = crate::burn_rate::format_span(burndown.commits_elapsed, burndown.days_elapsed);
     if burndown.blocking_delta == 0 && burndown.review_delta == 0 {
         return format!(
             "Trend: {} · no net smell change {span}",
             palette.paint(trend_color, trend)
         );
     }
-    format!(
-        "Trend: {} · {:+} blockers, {:+} review {span}{}",
-        palette.paint(trend_color, trend),
+    let blocking = crate::burn_rate::format_delta_with_percent(
+        burndown.base_blocking,
         burndown.blocking_delta,
+        "blockers",
+    );
+    let review = crate::burn_rate::format_delta_with_percent(
+        burndown.base_review,
         burndown.review_delta,
-        burn_rate_pace(burndown)
+        "review",
+    );
+    let pace = crate::burn_rate::format_pace_for_deltas(
+        burndown.blocking_delta,
+        burndown.current_blocking,
+        burndown.review_delta,
+        burndown.current_review,
+        burndown.commits_elapsed,
+        burndown.days_elapsed,
+    );
+    let pace_suffix = if pace.is_empty() {
+        String::new()
+    } else {
+        format!(" · {pace}")
+    };
+    format!(
+        "Trend: {} · {blocking}, {review} {span}{pace_suffix}",
+        palette.paint(trend_color, trend),
     )
 }
 
-fn append_burndown_table(output: &mut String, burndown: &Burndown, palette: Palette) {
-    let short_commit: String = burndown.base_commit.chars().take(7).collect();
+fn append_burndown_table(
+    output: &mut String,
+    heading: &str,
+    burndown: &Burndown,
+    palette: Palette,
+) {
     let _ = write!(
         output,
         "\n{}\n  Score: {} -> {} ({}) · Blockers: {} -> {} ({}) · Review: {} -> {} ({}) · Ignored: {} -> {} ({})\n  {}\n",
-        palette.paint(
-            "1",
-            &format!("Burndown since {} ({short_commit})", burndown.base_ref),
-        ),
+        palette.paint("1", heading),
         burndown.base_score,
         burndown.current_score,
         palette.delta(burndown.score_delta, 0, true),
@@ -2404,6 +2546,7 @@ mod tests {
             ],
             diagnostics: None,
             burndown: None,
+            maturation: None,
             next_steps: Vec::new(),
         };
         assert_eq!(exit_code(&warned.checks), 0);
@@ -2418,6 +2561,7 @@ mod tests {
                 ],
                 "diagnostics": null,
                 "burndown": null,
+                "maturation": null,
                 "next_steps": [],
             })
         );
@@ -2435,6 +2579,7 @@ mod tests {
             checks: vec![check("c", Status::Error, "broken")],
             diagnostics: None,
             burndown: None,
+            maturation: None,
             next_steps: Vec::new(),
         };
         assert_eq!(exit_code(&failed.checks), 2);
@@ -2519,6 +2664,7 @@ mod tests {
                 }],
             }),
             burndown: None,
+            maturation: None,
             next_steps: Vec::new(),
         };
         let table = to_table(&report, false);
@@ -2554,7 +2700,10 @@ mod tests {
         assert_eq!(json["diagnostics"]["total_smells"], 23);
         assert_eq!(json["diagnostics"]["smells"][0]["smell"], "Dead Code");
         assert_eq!(json["diagnostics"]["hotspots"][0]["path"], "src/lib.rs");
+    }
 
+    #[test]
+    fn clean_diagnostics_omit_smell_and_hotspot_tables() {
         let clean = DoctorReport {
             checks: vec![check("policy", Status::Ok, "ok")],
             diagnostics: Some(Diagnostics {
@@ -2573,6 +2722,7 @@ mod tests {
                 hotspots: Vec::new(),
             }),
             burndown: None,
+            maturation: None,
             next_steps: Vec::new(),
         };
         let clean_table = to_table(&clean, false);
@@ -2685,6 +2835,7 @@ mod tests {
             checks: vec![check("policy", Status::Ok, "ok")],
             diagnostics: Some(current),
             burndown: Some(burndown),
+            maturation: None,
             next_steps: Vec::new(),
         };
         let table = to_table(&report, false);
@@ -3176,6 +3327,7 @@ mod tests {
             checks: Vec::new(),
             diagnostics: None,
             burndown: None,
+            maturation: None,
             next_steps: steps,
         };
         assert!(to_table(&report, false).ends_with("\nNext steps\n  1. smells check --path app\n"));
@@ -3211,7 +3363,7 @@ mod tests {
         assert_eq!(burn_rate_trend(&burndown), "Improving");
         assert_eq!(
             format_burn_rate_line(&burndown, plain),
-            "Trend: Improving · -3 blockers, -2 review across 10 commits (7d) · ~0.3 blockers burned/commit (~3.0/week) · ~4 commits to 0 blockers at this pace"
+            "Trend: Improving · -3 blockers (-75%), -2 review (-40%) across 10 commits (7d) · ~0.3 blockers burned/commit (~3.0/week) · ~4 commits to 0 blockers at this pace"
         );
         assert!(
             format_burn_rate_line(&burndown, Palette { color: true })
@@ -3225,7 +3377,7 @@ mod tests {
         assert_eq!(burn_rate_trend(&burndown), "Growing debt");
         assert_eq!(
             format_burn_rate_line(&burndown, plain),
-            "Trend: Growing debt · +2 blockers, +1 review across 1 commit · ~2.0 blockers added/commit"
+            "Trend: Growing debt · +2 blockers (+50%), +1 review (+20%) across 1 commit · ~2.0 blockers added/commit"
         );
         assert!(
             format_burn_rate_line(&burndown, Palette { color: true })
@@ -3240,7 +3392,7 @@ mod tests {
         burndown.days_elapsed = 4;
         assert_eq!(
             format_burn_rate_line(&burndown, plain),
-            "Trend: Improving · -1 blockers, +0 review across 2 commits (4d) · ~0.5 blockers burned/commit (~1.8/week)"
+            "Trend: Improving · -1 blockers (-25%), +0 review across 2 commits (4d) · ~0.5 blockers burned/commit (~1.8/week)"
         );
 
         burndown.blocking_delta = 0;
@@ -3253,22 +3405,56 @@ mod tests {
         );
 
         burndown.review_delta = -1;
+        burndown.current_review = 4;
         assert_eq!(burn_rate_trend(&burndown), "Improving");
         assert_eq!(
             format_burn_rate_line(&burndown, plain),
-            "Trend: Improving · +0 blockers, -1 review in uncommitted changes"
+            "Trend: Improving · +0 blockers, -1 review (-20%) in uncommitted changes"
         );
         burndown.commits_elapsed = 2;
         burndown.days_elapsed = 0;
         assert_eq!(
             format_burn_rate_line(&burndown, plain),
-            "Trend: Improving · +0 blockers, -1 review across 2 commits"
+            "Trend: Improving · +0 blockers, -1 review (-20%) across 2 commits · ~0.5 review burned/commit · ~8 commits to 0 review at this pace"
         );
         burndown.review_delta = 1;
         assert_eq!(burn_rate_trend(&burndown), "Growing debt");
         burndown.blocking_delta = 1;
         burndown.review_delta = 0;
         assert_eq!(burn_rate_trend(&burndown), "Growing debt");
+    }
+
+    #[test]
+    fn missing_coverage_detail_and_maturation_table_render_cleanly() {
+        let zero_hidden = missing_coverage_detail("python", 0);
+        assert!(
+            zero_hidden.starts_with(
+                "no LCOV coverage found; CRAP scores (complex untested functions) assume 0% coverage."
+            ),
+            "{zero_hidden}"
+        );
+        assert!(!zero_hidden.contains("hid 0"), "{zero_hidden}");
+        let some_hidden = missing_coverage_detail("rust", 3);
+        assert!(
+            some_hidden.contains("hid 3 non-blocking CRAP estimate(s)"),
+            "{some_hidden}"
+        );
+
+        let mut maturation = empty_burndown("adoption", true);
+        maturation.base_commit = "1234567890".into();
+        let mat = DoctorReport {
+            checks: Vec::new(),
+            diagnostics: None,
+            burndown: None,
+            maturation: Some(maturation),
+            next_steps: Vec::new(),
+        };
+        assert!(
+            to_table(&mat, false).contains("Maturation since adoption (1234567)\n"),
+            "{}",
+            to_table(&mat, false)
+        );
+        assert_eq!(to_json(&mat)["maturation"]["base_commit"], "1234567890");
     }
 
     #[test]
@@ -3531,6 +3717,116 @@ mod tests {
         assert!(no_git_report.diagnostics.is_none());
         let _ = fs::remove_dir_all(&no_git);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoption_maturation_and_ledger_seeding_track_policy_origin() {
+        let dir = std::env::temp_dir().join(format!("smells-doctor-adopt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"a\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("quality-policy.json"), RUST_STARTER_POLICY).unwrap();
+        let long_fn = "pub fn f1(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n";
+        fs::write(
+            dir.join("src/lib.rs"),
+            format!("{long_fn}{}", long_fn.replace("f1", "f2")),
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "adopt"]);
+        let sha1 = git_rev_parse(&dir, "HEAD").unwrap();
+
+        let policy_file = ResolvedPolicy::File(dir.join("quality-policy.json"));
+        let built_in = ResolvedPolicy::BuiltIn {
+            rule_pack: "rust-v1",
+            text: RUST_STARTER_POLICY,
+        };
+        assert_eq!(
+            git_first_policy_commit(&dir, &dir.join("quality-policy.json")).as_deref(),
+            Some(sha1.as_str())
+        );
+        assert_eq!(git_root_commit(&dir).as_deref(), Some(sha1.as_str()));
+        assert_eq!(
+            detect_adoption_commit(&dir, &policy_file).as_deref(),
+            Some(sha1.as_str())
+        );
+        assert_eq!(
+            detect_adoption_commit(&dir, &built_in).as_deref(),
+            Some(sha1.as_str())
+        );
+        assert!(diagnose(&dir, None, None, None).maturation.is_none());
+
+        fs::write(dir.join("src/lib.rs"), long_fn).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "fix one"]);
+        let sha2 = git_rev_parse(&dir, "HEAD").unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            format!("{long_fn}pub fn ok()->u8{{1}}\n"),
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "neutral"]);
+        let sha3 = git_rev_parse(&dir, "HEAD").unwrap();
+
+        // When base == HEAD~1 (sha2 != sha1), doctor reports maturation since adoption (sha1)
+        // and seeds the ledger with sha1 (is_adoption = true) and sha3 (is_adoption = false).
+        let ledger_file = crate::burn_rate::ledger_path(&dir).unwrap();
+        let _ = fs::remove_file(&ledger_file);
+        let report = diagnose(&dir, None, None, Some("HEAD~1"));
+        let mat = report.maturation.as_ref().unwrap();
+        assert_eq!(mat.base_ref, "adoption");
+        assert_eq!(mat.base_commit, sha1);
+        assert_eq!(mat.blocking_delta, -1);
+        let entries = crate::burn_rate::load_ledger(&ledger_file);
+        assert!(entries.iter().any(|e| e.commit == sha1 && e.is_adoption));
+        assert!(entries.iter().any(|e| e.commit == sha3 && !e.is_adoption));
+
+        // When base == adoption (sha1), maturation is omitted to avoid duplicating burndown.
+        let same_as_base = diagnose(&dir, None, None, Some(&sha1));
+        assert!(same_as_base.maturation.is_none());
+
+        // When diagnose fails (bad --base), ledger is NOT modified.
+        let _ = fs::remove_file(&ledger_file);
+        let errored = diagnose(&dir, None, None, Some("refs/heads/no-such-ref"));
+        assert_eq!(exit_code(&errored.checks), 2);
+        assert!(crate::burn_rate::load_ledger(&ledger_file).is_empty());
+
+        let diag = report.diagnostics.as_ref().unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn dirty()->u8{1}\n").unwrap();
+        let mut burn = empty_burndown("HEAD~1", true);
+        burn.base_commit = sha2.clone();
+        seed_burn_rate_ledger(&dir, diag, Some(&burn), None, Some(&sha1));
+        let dirty_entries = crate::burn_rate::load_ledger(&ledger_file);
+        assert_eq!(dirty_entries.len(), 1);
+        assert_eq!(dirty_entries[0].commit, sha2);
+        assert!(!dirty_entries[0].is_adoption);
+
+        let _ = fs::remove_file(&ledger_file);
+        seed_burn_rate_ledger(
+            &dir,
+            diag,
+            Some(&empty_burndown("HEAD~1", true)),
+            None,
+            None,
+        );
+        assert!(crate::burn_rate::load_ledger(&ledger_file).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

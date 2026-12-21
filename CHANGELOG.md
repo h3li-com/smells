@@ -6,6 +6,21 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## 0.7.0 - 2026-12-18
 
+- Add lifetime repo-maturation burn rate across pre-commit hooks, `smells check`,
+  `smells-findings.log`, and `smells doctor`:
+  - Records compact commit-indexed telemetry snapshots in `.git/smells/burn-rate.jsonl`
+    (uncommitted local state, strictly read-only display telemetry that never affects
+    ratchet gating) so `smells check` and pre-commit hooks (`smells check --staged --base HEAD`)
+    show lifetime maturation (e.g. `Blockers 70 -> 30 (-40, -57%)`, pace/commit,
+    pace/week, and commits to 0) on stdout, as a structured `Burn rate | ...` header
+    line in `smells-findings.log` for coding agents, and as `burn_rate` in JSON reports.
+  - `smells doctor` detects the Git policy-adoption commit (`--diff-filter=A --reverse`),
+    prints `Maturation since adoption (<short>)` alongside the recent burndown window
+    (`maturation`, `blocking_percent_change`, `review_percent_change` in doctor JSON),
+    and backfills `.git/smells/burn-rate.jsonl` on fresh clones.
+  - Extends burn-rate pace and runway to review smells when blockers are already steady
+    at `0`, adds percentage deltas to `Trend:` lines, and avoids saying `hid 0` when no
+    0%-coverage CRAP estimates are hidden.
 - Add offline one-command setup (`smells init [--path DIR] [--rule-pack rust-v1|python-v1|typescript-v1] [--hook] [--force]`):
   infers the repository language (or uses `--rule-pack`), writes a starter
   `quality-policy.json` from the embedded templates, adds `smells-findings.log`,

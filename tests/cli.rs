@@ -4515,7 +4515,7 @@ fn init_sets_up_policy_gitignore_hook_and_doctor_reports_burn_rate_and_categorie
         "{table_stdout}"
     );
     assert!(
-        table_stdout.contains("Trend: Improving · -1 blockers, +0 review across 1 commit"),
+        table_stdout.contains("Trend: Improving · -1 blockers (-100%), +0 review across 1 commit"),
         "{table_stdout}"
     );
 
@@ -4530,4 +4530,89 @@ fn init_sets_up_policy_gitignore_hook_and_doctor_reports_burn_rate_and_categorie
         let help_stdout = String::from_utf8(help.stdout).unwrap();
         assert!(help_stdout.contains(expected), "{args:?}: {help_stdout}");
     }
+}
+
+#[test]
+fn pre_commit_and_doctor_track_repo_maturation_across_commits() {
+    let workspace = Workspace::new(
+        "pub fn a(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n\
+         pub fn b(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n\
+         pub fn c(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n\
+         pub fn d(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n",
+    );
+    workspace.source(
+        "Cargo.toml",
+        "[package]\nname = \"mature\"\nversion = \"0.1.0\"\n",
+    );
+    init_git_repo(&workspace.path);
+    // Commit 1: adopts quality-policy.json with 4 blocking smells.
+    git_stage_and_commit(&workspace.path, "adopt smells with 4 blockers");
+
+    // Seed ledger via doctor on adoption commit.
+    let (code, _) = doctor(&workspace, &[]);
+    assert_eq!(code, Some(0));
+
+    // Commit 2: pay down 2 blockers (4 -> 2, -50%).
+    workspace.source(
+        "src/lib.rs",
+        "pub fn a(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n\
+         pub fn b(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n",
+    );
+    workspace.git(&["add", "-A"]);
+    let staged_paydown = workspace.command(&["check", "--staged", "--base", "HEAD"]);
+    assert_eq!(staged_paydown.status.code(), Some(0), "{staged_paydown:?}");
+    let paydown_stdout = String::from_utf8(staged_paydown.stdout).unwrap();
+    assert!(
+        paydown_stdout.contains("Burn rate (since adoption "),
+        "{paydown_stdout}"
+    );
+    assert!(
+        paydown_stdout.contains("Blockers 4 -> 2 (-2, -50%)"),
+        "{paydown_stdout}"
+    );
+    let paydown_log = fs::read_to_string(workspace.path.join("smells-findings.log")).unwrap();
+    assert!(
+        paydown_log.contains("Burn rate | origin: adoption (")
+            && paydown_log.contains("| blockers: 4 -> 2 (-2, -50%)"),
+        "{paydown_log}"
+    );
+    git_stage_and_commit(&workspace.path, "pay down 2 blockers");
+
+    // Commit 3: neutral feature commit (0 delta vs HEAD), yet pre-commit still shows lifetime 4 -> 2!
+    workspace.source(
+        "src/lib.rs",
+        "pub fn a(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n\
+         pub fn b(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n\
+         pub fn clean_feature() -> u8 { 42 }\n",
+    );
+    workspace.git(&["add", "-A"]);
+    let staged_neutral = workspace.command(&["check", "--staged", "--base", "HEAD"]);
+    assert_eq!(staged_neutral.status.code(), Some(0), "{staged_neutral:?}");
+    let neutral_stdout = String::from_utf8(staged_neutral.stdout).unwrap();
+    assert!(
+        neutral_stdout.contains("Blockers 4 -> 2 (-2, -50%)"),
+        "{neutral_stdout}"
+    );
+    git_stage_and_commit(&workspace.path, "neutral feature");
+
+    // With explicit --base HEAD~1 (recent window), doctor ALSO surfaces Maturation since adoption.
+    let (code, data) = doctor(&workspace, &["--base", "HEAD~1"]);
+    assert_eq!(code, Some(0), "{data}");
+    assert_eq!(data["burndown"]["blocking_delta"], 0);
+    assert_eq!(data["maturation"]["base_ref"], "adoption");
+    assert_eq!(data["maturation"]["base_blocking"], 4);
+    assert_eq!(data["maturation"]["current_blocking"], 2);
+    assert_eq!(data["maturation"]["blocking_delta"], -2);
+    assert_eq!(data["maturation"]["blocking_percent_change"], -50);
+
+    let table = workspace.command(&["doctor", "--base", "HEAD~1"]);
+    let table_stdout = String::from_utf8(table.stdout).unwrap();
+    assert!(
+        table_stdout.contains("Maturation since adoption ("),
+        "{table_stdout}"
+    );
+    assert!(
+        table_stdout.contains("-2 blockers (-50%)"),
+        "{table_stdout}"
+    );
 }

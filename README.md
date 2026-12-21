@@ -55,7 +55,7 @@ Next steps
   2. smells check
 ```
 
-`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`, `.gitignore` for scan output, and a pre-commit hook), prints your 0–100 health score with its formula, shows active vs. clean smells across all 5 categories, ranks production hotspots first, computes your smell burn rate and trend against `--base` / `origin/main` / a recent commit checkpoint, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP (`complex untested functions`) scores use real numbers (skip with `--no-prompt`; a decline is remembered).
+`smells doctor` checks your setup (policy, Git history, coverage, `AGENTS.md`, `CODEOWNERS`, `.gitignore` for scan output, and a pre-commit hook), prints your 0–100 health score with its formula, shows active vs. clean smells across all 5 categories, ranks production hotspots first, computes both recent burndown (`--base` / `origin/main` / `HEAD~10`) and lifetime **Maturation since adoption**, and tells you the exact next step. If it can't find LCOV coverage, it offers to run your coverage tool so CRAP (`complex untested functions`) scores use real numbers (skip with `--no-prompt`; a decline is remembered).
 
 ## 3. Set up & gate your branch (one offline command)
 
@@ -68,13 +68,15 @@ smells check --base origin/main
 
 ```text
 Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy smell(s) unchanged).
+Burn rate (since adoption 56e1659, across 12 commits (33d)): Blockers 70 -> 30 (-40, -57%) · Review 1 -> 1 (+0) · Improving · ~3.3 blockers burned/commit (~8.5/week) · ~9 commits to 0 blockers at this pace
 Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | legacy_review: 0 | delta: +1 | new_ignores: 0
   F000001 | blocking | python.function_arguments | orders.py:1:1 — Long Parameter List (`publish`: parameter count 8, matches > 7)
 Finding Log: smells-findings.log
 Start at the Issue Index, then read every referenced detail.
 ```
 
-- Terminal output gives a plain-English verdict and names the smell, symbol, and limit on each blocker; `smells-findings.log` remains a complete, lossless log for coding agents (raw evidence, contracts, source excerpts, and ignore guidance).
+- Terminal output gives a plain-English verdict, lifetime repo-maturation burn rate (backed by an uncommitted local ledger in `.git/smells/burn-rate.jsonl`, read-only telemetry that never weakens gating), and names the smell, symbol, and limit on each blocker.
+- `smells-findings.log` remains a complete, lossless log for coding agents—including a structured `Burn rate | ...` header line alongside raw evidence, contracts, source excerpts, and ignore guidance.
 - Leave off `--base` to check the whole repository. `smells init` adds `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore` automatically.
 
 ## How blocking works

@@ -7,6 +7,7 @@ use std::{
 use super::coverage_prompt::Terminal;
 use crate::{
     adapters::outbound::coverage_tool,
+    burn_rate,
     core::{
         model::{ScanRequest, ScanTarget},
         ports::inbound::Scanner,
@@ -939,6 +940,23 @@ fn emit_report(report: &report::Report, options: &CheckOptions) -> Result<usize,
     Ok(saved_json_bytes.unwrap_or(stdout_json_bytes))
 }
 
+fn should_track_burn_rate(error_count: usize, has_evidence: bool, default_selection: bool) -> bool {
+    error_count == 0 && !has_evidence && default_selection
+}
+
+fn attach_burn_rate(options: &CheckOptions, report: &mut report::Report) {
+    if !should_track_burn_rate(
+        report.summary.error_count,
+        options.evidence_path.is_some(),
+        options.selection.is_default(),
+    ) {
+        return;
+    }
+    let root = options.source.as_deref().unwrap_or(Path::new("."));
+    let staged = options.source.is_none();
+    report.burn_rate = burn_rate::track_check(root, report, staged);
+}
+
 fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
     metrics::reset();
     let target = match options.source.as_deref() {
@@ -954,7 +972,8 @@ fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
         base_ref: options.base_ref.as_deref(),
         selection: &options.selection,
     };
-    let report = scanner.check(&request)?;
+    let mut report = scanner.check(&request)?;
+    attach_burn_rate(options, &mut report);
     metrics::write(emit_report(&report, options)?)?;
     Ok(report.exit())
 }
@@ -1057,6 +1076,9 @@ fn print_hook_summary(
         ignored: report.summary.ignored_findings,
     };
     println!("{}", verdict_explanation(counts, report.ratchet.as_ref()));
+    if let Some(trajectory) = &report.burn_rate {
+        println!("{}", burn_rate::format_terminal_line(trajectory));
+    }
     println!(
         "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
         report.summary.verdict,
@@ -1452,6 +1474,10 @@ mod tests {
             command(&arguments(&["policy", "show", "--policy", "p.json"])),
             Ok(Command::Show(_))
         ));
+        assert!(should_track_burn_rate(0, false, true));
+        assert!(!should_track_burn_rate(1, false, true));
+        assert!(!should_track_burn_rate(0, true, true));
+        assert!(!should_track_burn_rate(0, false, false));
     }
 
     #[test]
@@ -1499,6 +1525,7 @@ mod tests {
             candidate_blockers: 5,
             regressed_blockers: 0,
             legacy_within_envelope: 5,
+            reference_review: 2,
             legacy_review: 2,
             legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: 0,
