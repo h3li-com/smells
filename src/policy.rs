@@ -85,6 +85,16 @@ pub(crate) struct SelectionOptions {
     pub no_default_groups: bool,
 }
 
+impl SelectionOptions {
+    pub(crate) fn is_default(&self) -> bool {
+        self.included_groups.is_empty()
+            && self.only_groups.is_empty()
+            && self.excluded_groups.is_empty()
+            && !self.all_groups
+            && !self.no_default_groups
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct ResolvedSelection {
     pub default_groups: Vec<String>,
@@ -960,6 +970,46 @@ mod tests {
         assert!(invalid(|registry| {
             registry.smells.pop();
         }));
+    }
+
+    #[test]
+    fn selection_options_is_default_detects_every_selector_flag() {
+        assert!(SelectionOptions::default().is_default());
+        assert!(
+            !SelectionOptions {
+                included_groups: vec!["source".into()],
+                ..SelectionOptions::default()
+            }
+            .is_default()
+        );
+        assert!(
+            !SelectionOptions {
+                only_groups: vec!["source".into()],
+                ..SelectionOptions::default()
+            }
+            .is_default()
+        );
+        assert!(
+            !SelectionOptions {
+                excluded_groups: vec!["history".into()],
+                ..SelectionOptions::default()
+            }
+            .is_default()
+        );
+        assert!(
+            !SelectionOptions {
+                all_groups: true,
+                ..SelectionOptions::default()
+            }
+            .is_default()
+        );
+        assert!(
+            !SelectionOptions {
+                no_default_groups: true,
+                ..SelectionOptions::default()
+            }
+            .is_default()
+        );
     }
 
     #[test]

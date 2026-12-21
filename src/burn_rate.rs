@@ -1,0 +1,712 @@
+//! Local repo-maturation burn-rate telemetry ledger and formatting helpers.
+//!
+//! Stores compact commit-indexed snapshots in `.git/smells/burn-rate.jsonl` so
+//! pre-commit hooks, `smells check`, `smells-findings.log`, and `smells doctor`
+//! can surface lifetime smell burn rate (e.g. `700 -> 300`, `-57%`) in under a
+//! millisecond without adding any committed baseline file or affecting gating.
+
+use std::{
+    cmp::Ordering,
+    fmt::Write as _,
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use serde::{Deserialize, Serialize};
+
+const LEDGER_GIT_PATH: &str = "smells/burn-rate.jsonl";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct BurnRateSnapshot {
+    pub commit: String,
+    pub commit_timestamp: u64,
+    pub score: u8,
+    pub scanned_files: usize,
+    pub blocking: usize,
+    pub review: usize,
+    pub ignored: usize,
+    #[serde(default)]
+    pub is_adoption: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct BurnRateTrajectory {
+    pub origin_label: String,
+    pub origin_commit: String,
+    pub origin_score: u8,
+    pub current_score: u8,
+    pub score_delta: isize,
+    pub origin_blocking: usize,
+    pub current_blocking: usize,
+    pub blocking_delta: isize,
+    pub blocking_percent_change: Option<isize>,
+    pub origin_review: usize,
+    pub current_review: usize,
+    pub review_delta: isize,
+    pub review_percent_change: Option<isize>,
+    pub origin_ignored: usize,
+    pub current_ignored: usize,
+    pub ignored_delta: isize,
+    pub commits_elapsed: usize,
+    pub days_elapsed: usize,
+    pub trend: &'static str,
+}
+
+pub(crate) fn ledger_path(root: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            &root.to_string_lossy(),
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            LEDGER_GIT_PATH,
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+pub(crate) fn load_ledger(path: &Path) -> Vec<BurnRateSnapshot> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<BurnRateSnapshot>(line).ok())
+        .collect()
+}
+
+/// Inserts or updates a commit snapshot, keeping entries ordered by commit timestamp
+/// so `entries[0]` is always the earliest recorded baseline.
+pub(crate) fn upsert_snapshot(
+    entries: &mut Vec<BurnRateSnapshot>,
+    snapshot: BurnRateSnapshot,
+    overwrite_existing: bool,
+) {
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|entry| entry.commit == snapshot.commit)
+    {
+        if overwrite_existing {
+            *existing = snapshot;
+        }
+        return;
+    }
+    entries.push(snapshot);
+    entries.sort_by_key(|entry| entry.commit_timestamp);
+}
+
+pub(crate) fn save_ledger(path: &Path, entries: &[BurnRateSnapshot]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = String::new();
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    fs::write(path, out)
+}
+
+pub(crate) fn record_snapshot(
+    root: &Path,
+    snapshot: BurnRateSnapshot,
+    overwrite_existing: bool,
+) -> Option<Vec<BurnRateSnapshot>> {
+    let path = ledger_path(root)?;
+    let mut entries = load_ledger(&path);
+    upsert_snapshot(&mut entries, snapshot, overwrite_existing);
+    let _ = save_ledger(&path, &entries);
+    Some(entries)
+}
+
+pub(crate) fn origin_label(origin: &BurnRateSnapshot) -> &'static str {
+    if origin.is_adoption {
+        "adoption"
+    } else {
+        "baseline"
+    }
+}
+
+/// Updates the local `.git/smells/burn-rate.jsonl` ledger from a completed `smells check`
+/// and returns the lifetime maturation trajectory from the earliest recorded commit.
+pub(crate) fn track_check(
+    root: &Path,
+    report: &crate::report::Report,
+    staged: bool,
+) -> Option<BurnRateTrajectory> {
+    if let Some(ratchet) = &report.ratchet {
+        return track_ratchet_check(root, report, ratchet, staged);
+    }
+    track_working_tree_check(root, report)
+}
+
+fn track_ratchet_check(
+    root: &Path,
+    report: &crate::report::Report,
+    ratchet: &crate::core::ratchet::RatchetSummary,
+    staged: bool,
+) -> Option<BurnRateTrajectory> {
+    let path = ledger_path(root)?;
+    let mut entries = load_ledger(&path);
+    let files = report.scanned_files.len();
+    if !ratchet.reference_commit.is_empty() {
+        let ref_snapshot = BurnRateSnapshot {
+            commit: ratchet.reference_commit.clone(),
+            commit_timestamp: crate::doctor::git_commit_timestamp(root, &ratchet.reference_commit)
+                .unwrap_or(0),
+            score: crate::doctor::health_score(
+                files,
+                ratchet.reference_blockers,
+                ratchet.reference_review,
+            ),
+            scanned_files: files,
+            blocking: ratchet.reference_blockers,
+            review: ratchet.reference_review,
+            ignored: ratchet.reference_suppressions,
+            is_adoption: false,
+        };
+        upsert_snapshot(&mut entries, ref_snapshot, false);
+        let _ = save_ledger(&path, &entries);
+    }
+    let origin = entries.first()?;
+    let current = BurnRateSnapshot {
+        commit: if staged {
+            "staged".into()
+        } else {
+            crate::doctor::git_rev_parse(root, "HEAD").unwrap_or_default()
+        },
+        commit_timestamp: crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0),
+        score: crate::doctor::health_score(
+            files,
+            ratchet.candidate_blockers,
+            report.summary.review_signals,
+        ),
+        scanned_files: files,
+        blocking: ratchet.candidate_blockers,
+        review: report.summary.review_signals,
+        ignored: ratchet.candidate_suppressions,
+        is_adoption: false,
+    };
+    let (commits_between, days_elapsed) = crate::doctor::git_commit_distance(root, &origin.commit);
+    let commits_elapsed = commits_between + usize::from(staged);
+    Some(trajectory_between(
+        origin_label(origin),
+        origin,
+        &current,
+        commits_elapsed,
+        days_elapsed,
+    ))
+}
+
+fn track_working_tree_check(
+    root: &Path,
+    report: &crate::report::Report,
+) -> Option<BurnRateTrajectory> {
+    let head = crate::doctor::git_rev_parse(root, "HEAD")?;
+    let head_ts = crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0);
+    let files = report.scanned_files.len();
+    let current = BurnRateSnapshot {
+        commit: head.clone(),
+        commit_timestamp: head_ts,
+        score: crate::doctor::health_score(
+            files,
+            report.summary.blocking_findings,
+            report.summary.review_signals,
+        ),
+        scanned_files: files,
+        blocking: report.summary.blocking_findings,
+        review: report.summary.review_signals,
+        ignored: report.summary.ignored_findings,
+        is_adoption: false,
+    };
+    let path = ledger_path(root)?;
+    let mut entries = load_ledger(&path);
+    if !crate::doctor::git_working_tree_dirty(root) {
+        upsert_snapshot(&mut entries, current.clone(), true);
+        let _ = save_ledger(&path, &entries);
+    }
+    let origin = entries.first()?;
+    let changed = origin.commit != head
+        || origin.blocking != current.blocking
+        || origin.review != current.review;
+    if !changed {
+        return None;
+    }
+    let (commits_elapsed, days_elapsed) = crate::doctor::git_commit_distance(root, &origin.commit);
+    Some(trajectory_between(
+        origin_label(origin),
+        origin,
+        &current,
+        commits_elapsed,
+        days_elapsed,
+    ))
+}
+
+pub(crate) fn percent_change(base: usize, delta: isize) -> Option<isize> {
+    if base == 0 {
+        return None;
+    }
+    let abs_pct = (delta.unsigned_abs().saturating_mul(100) + base / 2) / base;
+    let signed = abs_pct.cast_signed();
+    match delta.cmp(&0) {
+        Ordering::Less => Some(-signed),
+        Ordering::Greater => Some(signed),
+        Ordering::Equal => None,
+    }
+}
+
+pub(crate) fn trend_label(blocking_delta: isize, review_delta: isize) -> &'static str {
+    match (blocking_delta.cmp(&0), review_delta.cmp(&0)) {
+        (Ordering::Less, _) | (Ordering::Equal, Ordering::Less) => "Improving",
+        (Ordering::Greater, _) | (Ordering::Equal, Ordering::Greater) => "Growing debt",
+        (Ordering::Equal, Ordering::Equal) => "Holding steady",
+    }
+}
+
+pub(crate) fn format_tenths(tenths: usize) -> String {
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+pub(crate) fn format_span(commits: usize, days: usize) -> String {
+    if commits == 0 {
+        return "in uncommitted changes".into();
+    }
+    let noun = if commits == 1 { "commit" } else { "commits" };
+    if days > 0 {
+        format!("across {commits} {noun} ({days}d)")
+    } else {
+        format!("across {commits} {noun}")
+    }
+}
+
+pub(crate) fn format_metric_pace(
+    delta: isize,
+    current: usize,
+    unit: &str,
+    commits: usize,
+    days: usize,
+) -> String {
+    if commits == 0 {
+        return String::new();
+    }
+    let (direction, burned) = match delta.cmp(&0) {
+        Ordering::Less => ("burned", true),
+        Ordering::Greater => ("added", false),
+        Ordering::Equal => return String::new(),
+    };
+    let abs_delta = delta.unsigned_abs();
+    let per_commit_tenths = (abs_delta.saturating_mul(10) + commits / 2) / commits;
+    let mut pace = format!(
+        "~{} {unit} {direction}/commit",
+        format_tenths(per_commit_tenths)
+    );
+    if days >= 3 {
+        let per_week_tenths = (abs_delta.saturating_mul(70) + days / 2) / days;
+        let _ = write!(pace, " (~{}/week)", format_tenths(per_week_tenths));
+    }
+    if burned && current > 0 {
+        let remaining = current.saturating_mul(commits).div_ceil(abs_delta);
+        let _ = write!(pace, " · ~{remaining} commits to 0 {unit} at this pace");
+    }
+    pace
+}
+
+pub(crate) fn format_pace_for_deltas(
+    blocking_delta: isize,
+    current_blocking: usize,
+    review_delta: isize,
+    current_review: usize,
+    commits: usize,
+    days: usize,
+) -> String {
+    if blocking_delta != 0 {
+        format_metric_pace(blocking_delta, current_blocking, "blockers", commits, days)
+    } else {
+        format_metric_pace(review_delta, current_review, "review", commits, days)
+    }
+}
+
+pub(crate) fn format_delta_with_percent(base: usize, delta: isize, unit: &str) -> String {
+    match percent_change(base, delta) {
+        Some(pct) => format!("{delta:+} {unit} ({pct:+}%)"),
+        None => format!("{delta:+} {unit}"),
+    }
+}
+
+fn format_transition(base: usize, current: usize, delta: isize, pct: Option<isize>) -> String {
+    match pct {
+        Some(pct) => format!("{base} -> {current} ({delta:+}, {pct:+}%)"),
+        None => format!("{base} -> {current} ({delta:+})"),
+    }
+}
+
+pub(crate) fn trajectory_between(
+    origin_label: &str,
+    origin: &BurnRateSnapshot,
+    current: &BurnRateSnapshot,
+    commits_elapsed: usize,
+    days_elapsed: usize,
+) -> BurnRateTrajectory {
+    let blocking_delta = current.blocking.cast_signed() - origin.blocking.cast_signed();
+    let review_delta = current.review.cast_signed() - origin.review.cast_signed();
+    let ignored_delta = current.ignored.cast_signed() - origin.ignored.cast_signed();
+    BurnRateTrajectory {
+        origin_label: origin_label.into(),
+        origin_commit: origin.commit.clone(),
+        origin_score: origin.score,
+        current_score: current.score,
+        score_delta: isize::from(current.score) - isize::from(origin.score),
+        origin_blocking: origin.blocking,
+        current_blocking: current.blocking,
+        blocking_delta,
+        blocking_percent_change: percent_change(origin.blocking, blocking_delta),
+        origin_review: origin.review,
+        current_review: current.review,
+        review_delta,
+        review_percent_change: percent_change(origin.review, review_delta),
+        origin_ignored: origin.ignored,
+        current_ignored: current.ignored,
+        ignored_delta,
+        commits_elapsed,
+        days_elapsed,
+        trend: trend_label(blocking_delta, review_delta),
+    }
+}
+
+pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory) -> String {
+    let short_commit: String = trajectory.origin_commit.chars().take(7).collect();
+    let span = format_span(trajectory.commits_elapsed, trajectory.days_elapsed);
+    let blockers = format_transition(
+        trajectory.origin_blocking,
+        trajectory.current_blocking,
+        trajectory.blocking_delta,
+        trajectory.blocking_percent_change,
+    );
+    let review = format_transition(
+        trajectory.origin_review,
+        trajectory.current_review,
+        trajectory.review_delta,
+        trajectory.review_percent_change,
+    );
+    let pace = format_pace_for_deltas(
+        trajectory.blocking_delta,
+        trajectory.current_blocking,
+        trajectory.review_delta,
+        trajectory.current_review,
+        trajectory.commits_elapsed,
+        trajectory.days_elapsed,
+    );
+    let pace_suffix = if pace.is_empty() {
+        String::new()
+    } else {
+        format!(" · {pace}")
+    };
+    format!(
+        "Burn rate (since {} {short_commit}, {span}): Blockers {blockers} · Review {review} · {}{pace_suffix}",
+        trajectory.origin_label, trajectory.trend
+    )
+}
+
+pub(crate) fn format_finding_log_line(trajectory: &BurnRateTrajectory) -> String {
+    let short_commit: String = trajectory.origin_commit.chars().take(7).collect();
+    let blockers = format_transition(
+        trajectory.origin_blocking,
+        trajectory.current_blocking,
+        trajectory.blocking_delta,
+        trajectory.blocking_percent_change,
+    );
+    let review = format_transition(
+        trajectory.origin_review,
+        trajectory.current_review,
+        trajectory.review_delta,
+        trajectory.review_percent_change,
+    );
+    let pace = format_pace_for_deltas(
+        trajectory.blocking_delta,
+        trajectory.current_blocking,
+        trajectory.review_delta,
+        trajectory.current_review,
+        trajectory.commits_elapsed,
+        trajectory.days_elapsed,
+    );
+    let pace_field = if pace.is_empty() {
+        String::new()
+    } else {
+        format!(" | pace: {pace}")
+    };
+    format!(
+        "Burn rate | origin: {} ({short_commit}) | commits: {} | days: {} | trend: {} | score: {} -> {} ({:+}) | blockers: {blockers} | review: {review} | ignored: {} -> {} ({:+}){pace_field}",
+        trajectory.origin_label,
+        trajectory.commits_elapsed,
+        trajectory.days_elapsed,
+        trajectory.trend,
+        trajectory.origin_score,
+        trajectory.current_score,
+        trajectory.score_delta,
+        trajectory.origin_ignored,
+        trajectory.current_ignored,
+        trajectory.ignored_delta,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(commit: &str, ts: u64, blocking: usize, review: usize) -> BurnRateSnapshot {
+        BurnRateSnapshot {
+            commit: commit.into(),
+            commit_timestamp: ts,
+            score: crate::doctor::health_score(50, blocking, review),
+            scanned_files: 50,
+            blocking,
+            review,
+            ignored: 0,
+            is_adoption: false,
+        }
+    }
+
+    #[test]
+    fn percent_change_and_trend_label_handle_all_directions_and_zero_base() {
+        assert_eq!(percent_change(0, 5), None);
+        assert_eq!(percent_change(100, 0), None);
+        assert_eq!(percent_change(700, -400), Some(-57));
+        assert_eq!(percent_change(100, 25), Some(25));
+        assert_eq!(percent_change(8, -1), Some(-13));
+
+        assert_eq!(
+            format_delta_with_percent(700, -400, "blockers"),
+            "-400 blockers (-57%)"
+        );
+        assert_eq!(format_delta_with_percent(0, 2, "blockers"), "+2 blockers");
+
+        assert_eq!(trend_label(-1, 5), "Improving");
+        assert_eq!(trend_label(0, -1), "Improving");
+        assert_eq!(trend_label(1, -5), "Growing debt");
+        assert_eq!(trend_label(0, 1), "Growing debt");
+        assert_eq!(trend_label(0, 0), "Holding steady");
+
+        let mut adopted = snapshot("aaa", 100, 1, 0);
+        assert_eq!(origin_label(&adopted), "baseline");
+        adopted.is_adoption = true;
+        assert_eq!(origin_label(&adopted), "adoption");
+    }
+
+    #[test]
+    fn pace_formats_blockers_and_falls_back_to_review_when_blockers_are_steady() {
+        assert_eq!(format_metric_pace(-10, 5, "blockers", 0, 7), "");
+        assert_eq!(format_metric_pace(0, 5, "blockers", 4, 7), "");
+        assert_eq!(
+            format_pace_for_deltas(-400, 300, -40, 80, 10, 14),
+            "~40.0 blockers burned/commit (~200.0/week) · ~8 commits to 0 blockers at this pace"
+        );
+        assert_eq!(
+            format_pace_for_deltas(0, 0, -30, 20, 3, 7),
+            "~10.0 review burned/commit (~30.0/week) · ~2 commits to 0 review at this pace"
+        );
+        assert_eq!(
+            format_pace_for_deltas(0, 0, 6, 46, 2, 2),
+            "~3.0 review added/commit"
+        );
+        assert_eq!(format_pace_for_deltas(0, 0, 0, 0, 5, 10), "");
+        assert_eq!(format_span(0, 0), "in uncommitted changes");
+        assert_eq!(format_span(1, 0), "across 1 commit");
+        assert_eq!(format_span(4, 14), "across 4 commits (14d)");
+    }
+
+    #[test]
+    fn trajectory_formats_terminal_and_lossless_finding_log_lines() {
+        let mut origin = snapshot("56e1659abcdef", 1_700_000_000, 700, 120);
+        origin.score = 25;
+        origin.ignored = 5;
+        let mut current = snapshot("91d13cdabcdef", 1_701_209_600, 300, 80);
+        current.score = 70;
+        current.ignored = 2;
+        let trajectory = trajectory_between("adoption", &origin, &current, 4, 14);
+        assert_eq!(trajectory.score_delta, 45);
+        assert_eq!(trajectory.ignored_delta, -3);
+        assert_eq!(trajectory.blocking_delta, -400);
+        assert_eq!(trajectory.blocking_percent_change, Some(-57));
+        assert_eq!(trajectory.review_delta, -40);
+        assert_eq!(trajectory.review_percent_change, Some(-33));
+        assert_eq!(trajectory.trend, "Improving");
+
+        let terminal = format_terminal_line(&trajectory);
+        assert_eq!(
+            terminal,
+            "Burn rate (since adoption 56e1659, across 4 commits (14d)): Blockers 700 -> 300 (-400, -57%) · Review 120 -> 80 (-40, -33%) · Improving · ~100.0 blockers burned/commit (~200.0/week) · ~3 commits to 0 blockers at this pace"
+        );
+        let log_line = format_finding_log_line(&trajectory);
+        assert!(
+            log_line.starts_with("Burn rate | origin: adoption (56e1659) | commits: 4 | days: 14 | trend: Improving | score: 25 -> 70 (+45)"),
+            "{log_line}"
+        );
+        assert!(
+            log_line.contains("| blockers: 700 -> 300 (-400, -57%) | review: 120 -> 80 (-40, -33%) | ignored: 5 -> 2 (-3) | pace: ~100.0 blockers burned/commit"),
+            "{log_line}"
+        );
+
+        let steady = trajectory_between("adoption", &origin, &origin, 0, 0);
+        assert!(!format_terminal_line(&steady).contains("burned/commit"));
+        assert!(!format_finding_log_line(&steady).contains("| pace:"));
+    }
+
+    #[test]
+    fn track_check_handles_working_tree_dirty_clean_and_ratchet_commits() {
+        let dir =
+            std::env::temp_dir().join(format!("smells-burnrate-track-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+        fs::write(dir.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c1"]);
+        let sha1 = crate::doctor::git_rev_parse(&dir, "HEAD").unwrap();
+
+        let make_report =
+            |blocking: usize,
+             review: usize,
+             ratchet: Option<crate::core::ratchet::RatchetSummary>| {
+                let policy_text = include_str!("../examples/quality-policy.json");
+                let registry = crate::policy::registry_for_policy(policy_text).unwrap();
+                let policy = crate::policy::parse(policy_text, &registry).unwrap();
+                let mut report = crate::report::Report::new(
+                    &registry,
+                    &policy,
+                    "working_tree",
+                    &[],
+                    &crate::core::model::History::default(),
+                );
+                report.summary.blocking_findings = blocking;
+                report.summary.review_signals = review;
+                report.ratchet = ratchet;
+                report
+            };
+
+        // First clean working-tree scan records sha1 and returns None (unchanged from self).
+        let r1 = make_report(4, 2, None);
+        assert_eq!(track_check(&dir, &r1, false), None);
+        assert_eq!(load_ledger(&ledger_path(&dir).unwrap()).len(), 1);
+
+        // Dirty edit with fewer blockers returns trajectory without overwriting sha1.
+        fs::write(dir.join("src/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        let r_dirty = make_report(3, 2, None);
+        let dirty_traj = track_check(&dir, &r_dirty, false).unwrap();
+        assert_eq!(dirty_traj.blocking_delta, -1);
+        assert_eq!(load_ledger(&ledger_path(&dir).unwrap())[0].blocking, 4);
+
+        // Dirty edit changing only review signals also returns trajectory.
+        let r_review = make_report(4, 1, None);
+        assert_eq!(
+            track_check(&dir, &r_review, false).unwrap().review_delta,
+            -1
+        );
+
+        // Commit 2 cleanly: working-tree scan on new commit returns trajectory across 1 commit.
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "c2"]);
+        let sha2 = crate::doctor::git_rev_parse(&dir, "HEAD").unwrap();
+        let r2 = make_report(4, 2, None);
+        let c2_traj = track_check(&dir, &r2, false).unwrap();
+        assert_eq!(c2_traj.commits_elapsed, 1);
+        assert_eq!(c2_traj.origin_commit, sha1);
+
+        // Ratchet staged scan adds +1 commit for the staged commit and records missing reference_commit.
+        let ratchet = crate::core::ratchet::RatchetSummary {
+            reference_ref: "HEAD".into(),
+            reference_commit: sha2.clone(),
+            reference_blockers: 4,
+            candidate_blockers: 2,
+            regressed_blockers: 0,
+            legacy_within_envelope: 2,
+            reference_review: 2,
+            legacy_review: 2,
+            legacy_review_keys: std::collections::BTreeSet::new(),
+            burndown_delta: -2,
+            reference_suppressions: 0,
+            candidate_suppressions: 0,
+            new_suppressions: 0,
+            suppression_guardrail_triggered: false,
+            policy_changed: false,
+            policy_weakened_rules: Vec::new(),
+        };
+        let r_staged = make_report(0, 2, Some(ratchet.clone()));
+        let staged_traj = track_check(&dir, &r_staged, true).unwrap();
+        assert_eq!(staged_traj.commits_elapsed, 2);
+        assert_eq!(staged_traj.blocking_delta, -2);
+        let wt_ratchet = track_check(&dir, &r_staged, false).unwrap();
+        assert_eq!(wt_ratchet.commits_elapsed, 1);
+
+        // Empty ledger with non-empty reference_commit seeds reference_commit.
+        fs::remove_file(ledger_path(&dir).unwrap()).unwrap();
+        let seeded = track_check(&dir, &r_staged, true).unwrap();
+        assert_eq!(seeded.origin_commit, sha2);
+        assert_eq!(seeded.commits_elapsed, 1);
+
+        // Empty ledger with empty reference_commit returns None.
+        fs::remove_file(ledger_path(&dir).unwrap()).unwrap();
+        let empty_ref = make_report(
+            0,
+            2,
+            Some(crate::core::ratchet::RatchetSummary {
+                reference_commit: String::new(),
+                ..ratchet
+            }),
+        );
+        assert_eq!(track_check(&dir, &empty_ref, true), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_upserts_orders_by_timestamp_and_persists_inside_git_dir() {
+        let mut entries = Vec::new();
+        upsert_snapshot(&mut entries, snapshot("bbb", 200, 50, 10), true);
+        upsert_snapshot(&mut entries, snapshot("aaa", 100, 100, 20), true);
+        assert_eq!(entries[0].commit, "aaa");
+        assert_eq!(entries[1].commit, "bbb");
+
+        // overwrite_existing = false preserves existing entry; true updates it.
+        upsert_snapshot(&mut entries, snapshot("aaa", 100, 999, 999), false);
+        assert_eq!(entries[0].blocking, 100);
+        upsert_snapshot(&mut entries, snapshot("aaa", 100, 80, 15), true);
+        assert_eq!(entries[0].blocking, 80);
+
+        let dir =
+            std::env::temp_dir().join(format!("smells-burnrate-ledger-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(ledger_path(&dir), None);
+        assert!(load_ledger(&dir.join("missing.jsonl")).is_empty());
+
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let recorded = record_snapshot(&dir, snapshot("ccc", 300, 10, 5), true).unwrap();
+        assert_eq!(recorded.len(), 1);
+        let path = ledger_path(&dir).unwrap();
+        assert!(path.is_file());
+        assert_eq!(load_ledger(&path), recorded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

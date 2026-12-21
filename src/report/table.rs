@@ -493,6 +493,9 @@ fn finding_log_header(report: &Report) -> Vec<String> {
             ratchet_summary_note(report.ratchet.as_ref())
         ),
     ];
+    if let Some(burn_rate) = &report.burn_rate {
+        lines.push(crate::burn_rate::format_finding_log_line(burn_rate));
+    }
     if let Some(ratchet) = &report.ratchet {
         lines.push(format!(
             "Omitted {} legacy blocking and {} legacy review finding(s) already present at {}; run `smells check` without --base or --staged for the complete log.",
@@ -610,6 +613,7 @@ mod tests {
             candidate_blockers: 3,
             regressed_blockers: 0,
             legacy_within_envelope: 3,
+            reference_review: 4,
             legacy_review: 4,
             legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -2,

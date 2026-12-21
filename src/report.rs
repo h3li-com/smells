@@ -174,6 +174,8 @@ pub(crate) struct Report {
     pub(crate) summary: ReportSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ratchet: Option<RatchetSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) burn_rate: Option<crate::burn_rate::BurnRateTrajectory>,
     pub(crate) attestation: RunAttestation,
     implementation_results: Vec<ImplementationResult>,
     pub(crate) smell_results: Vec<SmellResult>,
@@ -182,12 +184,6 @@ pub(crate) struct Report {
     pub(crate) evidence: ReportEvidence,
     #[serde(serialize_with = "serialize_report_errors")]
     pub(crate) errors: Vec<ReportError>,
-    #[serde(skip)]
-    policy_sha256: String,
-    #[serde(skip)]
-    has_global_error: bool,
-    #[serde(skip)]
-    incomplete_rule_ids: BTreeSet<String>,
     /// Declarations the scanner knows are test code, beyond conventional test paths:
     /// Rust `#[cfg(test)]` modules and `#[test]` functions inside production files.
     #[serde(skip)]
@@ -195,6 +191,13 @@ pub(crate) struct Report {
     #[serde(skip)]
     pub(crate) implementation_scopes: Vec<Implementation>,
     #[serde(skip)]
+    internals: ReportInternals,
+}
+
+struct ReportInternals {
+    policy_sha256: String,
+    has_global_error: bool,
+    incomplete_rule_ids: BTreeSet<String>,
     rule_metadata: BTreeMap<String, RuleMetadata>,
 }
 
@@ -445,6 +448,7 @@ impl Report {
             policy_selection: policy.resolved.clone(),
             summary: ReportSummary::default(),
             ratchet: None,
+            burn_rate: None,
             attestation: RunAttestation::default(),
             implementation_results: vec![],
             smell_results: vec![],
@@ -457,17 +461,21 @@ impl Report {
                 findings: vec![],
             },
             errors: vec![],
-            policy_sha256: String::new(),
-            has_global_error: false,
-            incomplete_rule_ids: BTreeSet::new(),
             test_code: BTreeSet::new(),
             implementation_scopes: implementations.to_vec(),
-            rule_metadata,
+            internals: ReportInternals {
+                policy_sha256: String::new(),
+                has_global_error: false,
+                incomplete_rule_ids: BTreeSet::new(),
+                rule_metadata,
+            },
         }
     }
 
     pub(crate) fn rule_error(&mut self, rule_id: &str, error: &str) {
-        self.incomplete_rule_ids.insert(rule_id.to_string());
+        self.internals
+            .incomplete_rule_ids
+            .insert(rule_id.to_string());
         // A file that fails to parse already has its own scan error, so the rules
         // it leaves incomplete do not repeat the message.
         if self
@@ -486,7 +494,9 @@ impl Report {
 
     pub(crate) fn begin_scan(&mut self, input: &Input) {
         self.metadata.input_sha256.clone_from(&input.digest);
-        self.policy_sha256.clone_from(&input.policy_sha256);
+        self.internals
+            .policy_sha256
+            .clone_from(&input.policy_sha256);
         self.scanned_files = input.files.keys().cloned().collect();
         self.source_roles.clone_from(&input.source_roles);
         self.source_role_candidates = crate::migration::resolve_source_role_candidates(input);
@@ -523,7 +533,7 @@ impl Report {
     }
 
     pub(crate) fn error(&mut self, error: impl Into<String>) {
-        self.has_global_error = true;
+        self.internals.has_global_error = true;
         self.errors.push(ReportError {
             message: error.into(),
             rule_id: None,
@@ -532,7 +542,7 @@ impl Report {
     }
 
     pub(crate) fn error_at(&mut self, error: impl Into<String>, location: Location) {
-        self.has_global_error = true;
+        self.internals.has_global_error = true;
         self.errors.push(ReportError {
             message: error.into(),
             rule_id: None,
@@ -684,7 +694,12 @@ impl Report {
         if !policy.enabled(id) {
             return;
         }
-        let metadata = self.rule_metadata.get(id).expect("registered rule").clone();
+        let metadata = self
+            .internals
+            .rule_metadata
+            .get(id)
+            .expect("registered rule")
+            .clone();
         let measurement_index = self.measurements.len();
         let measurement_evidence =
             normalized_measurement_evidence(&evidence, &mut self.evidence_provider_catalog);
@@ -820,6 +835,7 @@ impl Report {
             }
             if !used {
                 if self
+                    .internals
                     .incomplete_rule_ids
                     .contains(&parsed_suppression.suppression.rule_id)
                 {
@@ -917,7 +933,9 @@ impl Report {
                     }
                 } else if mode == "off" {
                     "disabled"
-                } else if self.has_global_error || self.incomplete_rule_ids.contains(rule_id) {
+                } else if self.internals.has_global_error
+                    || self.internals.incomplete_rule_ids.contains(rule_id)
+                {
                     "incomplete_scan"
                 } else {
                     "measured_defined_scope"
@@ -1115,7 +1133,7 @@ fn build_attestation(report: &Report) -> RunAttestation {
         rules_measured,
         rules_incomplete,
         history_complete: report.metadata.history_scope.available,
-        policy_sha256: report.policy_sha256.clone(),
+        policy_sha256: report.internals.policy_sha256.clone(),
         suppressions_total: report.summary.ignored_findings,
         ratchet_active: report.ratchet.is_some(),
     }
@@ -1249,7 +1267,10 @@ fn build_smell_results(report: &Report, source_files: Option<&[String]>) -> Vec<
                 .iter()
                 .enumerate()
                 .filter(|(_, measurement)| {
-                    report.rule_metadata[&measurement.rule_id].guidance.smell_id == smell_id
+                    report.internals.rule_metadata[&measurement.rule_id]
+                        .guidance
+                        .smell_id
+                        == smell_id
                         && source_files
                             .is_none_or(|files| measurement_in_source_files(measurement, files))
                 })
@@ -1485,6 +1506,7 @@ mod tests {
             candidate_blockers: 0,
             regressed_blockers: 0,
             legacy_within_envelope: 0,
+            reference_review: 0,
             legacy_review: 0,
             legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -1,
