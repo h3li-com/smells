@@ -125,6 +125,10 @@ struct ReportMetadata {
     implementation_sha256: String,
 }
 
+pub(crate) fn rule_pack(report: &Report) -> &str {
+    &report.metadata.rule_pack
+}
+
 pub(crate) struct ReportError {
     pub(crate) message: String,
     rule_id: Option<String>,

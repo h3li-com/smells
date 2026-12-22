@@ -10,10 +10,12 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   `smells-findings.log`, and `smells doctor`:
   - Records compact commit-indexed telemetry snapshots in `.git/smells/burn-rate.jsonl`
     (uncommitted local state, strictly read-only display telemetry that never affects
-    ratchet gating) so `smells check` and pre-commit hooks (`smells check --staged --base HEAD`)
-    show lifetime maturation (e.g. `Blockers 70 -> 30 (-40, -57%)`, pace/commit,
-    pace/week, and commits to 0) on stdout, as a structured `Burn rate | ...` header
-    line in `smells-findings.log` for coding agents, and as `burn_rate` in JSON reports.
+    ratchet gating), scoped per `rule_pack` so multi-language monorepos track independent
+    maturation trajectories on the same commit SHA, so `smells check` and pre-commit
+    hooks (`smells check --staged --base HEAD`) show lifetime maturation (e.g.
+    `Blockers 70 -> 30 (-40, -57%)`, pace/commit, pace/week, and commits to 0) on stdout,
+    as a structured `Burn rate | ...` header line in `smells-findings.log` for coding
+    agents, and as `burn_rate` in JSON reports.
   - `smells doctor` detects the Git policy-adoption commit (`--diff-filter=A --reverse`),
     prints `Maturation since adoption (<short>)` alongside the recent burndown window
     (`maturation`, `blocking_percent_change`, `review_percent_change` in doctor JSON),
@@ -26,8 +28,10 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   `quality-policy.json` from the embedded templates, adds `smells-findings.log`,
   `smells-report.json`, and `lcov.info` to `.gitignore`, and with `--hook`
   installs a `.git/hooks/pre-commit` hook that runs `smells check --staged --base HEAD`
-  (falling back to `--staged` on an unborn initial commit and failing closed if an
-  unrelated hook already exists unless `--force` is given). Missing-policy and
+  (passing `--policy <subproject>/quality-policy.json` for monorepo subprojects and
+  auto-appending additional subproject gates to an existing smells hook while still
+  failing closed if an unrelated hook already exists unless `--force` is given, and
+  falling back to `--staged` on an unborn initial commit). Missing-policy and
   governance hints now recommend `smells init` instead of `curl`.
 - Add per-subcommand `--help` (`smells --help`, `smells init --help`,
   `smells doctor --help`, `smells check --help`, `smells policy show --help`,
