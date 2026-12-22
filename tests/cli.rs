@@ -4616,3 +4616,233 @@ fn pre_commit_and_doctor_track_repo_maturation_across_commits() {
         "{table_stdout}"
     );
 }
+
+fn hook_path_env() -> std::ffi::OsString {
+    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_smells"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut path_entries = vec![bin_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(path_entries).unwrap()
+}
+
+#[test]
+fn monorepo_init_hook_allows_clean_unborn_initial_commit() {
+    let dir = std::env::temp_dir().join(format!(
+        "smells-monorepo-unborn-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("api/src")).unwrap();
+    fs::create_dir_all(dir.join("web/src")).unwrap();
+    fs::write(
+        dir.join("api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("api/src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    fs::write(
+        dir.join("web/package.json"),
+        "{\"name\":\"web\",\"version\":\"1.0.0\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("web/src/app.ts"),
+        "export function ok(): number { return 1; }\n",
+    )
+    .unwrap();
+
+    let workspace = Workspace { path: dir };
+    workspace.git(&["init", "--quiet"]);
+    workspace.git(&["config", "user.email", "mono@example.com"]);
+    workspace.git(&["config", "user.name", "Mono"]);
+
+    assert_eq!(
+        workspace
+            .command(&["init", "--path", "api", "--hook"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        workspace
+            .command(&["init", "--path", "web", "--hook"])
+            .status
+            .code(),
+        Some(0)
+    );
+    workspace.git(&["add", "-A"]);
+    let commit = Command::new("git")
+        .args(["commit", "-m", "initial clean monorepo"])
+        .current_dir(&workspace.path)
+        .env("PATH", hook_path_env())
+        .env("SMELLS_NO_PROMPT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        commit.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&commit.stdout),
+        String::from_utf8_lossy(&commit.stderr)
+    );
+}
+
+#[test]
+fn monorepo_init_hook_gates_multiple_subprojects_and_scopes_burn_rate_per_pack() {
+    let dir = std::env::temp_dir().join(format!(
+        "smells-monorepo-e2e-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("api/src")).unwrap();
+    fs::create_dir_all(dir.join("web/src")).unwrap();
+    fs::write(
+        dir.join("api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("api/src/lib.rs"),
+        "pub fn r1(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n\
+         pub fn r2(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n\
+         pub fn r3(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n\
+         pub fn r4(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("web/package.json"),
+        "{\"name\":\"web\",\"version\":\"1.0.0\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("web/src/app.ts"),
+        "export function w1(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number){return a+b+c+d+e+f+g+h;}\n\
+         export function w2(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number){return a+b+c+d+e+f+g+h;}\n",
+    )
+    .unwrap();
+
+    let workspace = Workspace { path: dir };
+    workspace.git(&["init", "--quiet"]);
+    workspace.git(&["config", "user.email", "mono@example.com"]);
+    workspace.git(&["config", "user.name", "Mono"]);
+    // Existing monorepo with legacy smells before smells adoption.
+    git_stage_and_commit(&workspace.path, "legacy monorepo");
+
+    let init_api = workspace.command(&["init", "--path", "api", "--hook"]);
+    assert_eq!(init_api.status.code(), Some(0), "{init_api:?}");
+    let init_web = workspace.command(&["init", "--path", "web", "--hook"]);
+    assert_eq!(init_web.status.code(), Some(0), "{init_web:?}");
+
+    let path_env = hook_path_env();
+    let git_commit = |msg: &str| {
+        Command::new("git")
+            .args(["commit", "-m", msg])
+            .current_dir(&workspace.path)
+            .env("PATH", &path_env)
+            .env("SMELLS_NO_PROMPT", "1")
+            .output()
+            .unwrap()
+    };
+
+    // Adopting smells on an existing monorepo passes the real pre-commit hook via --base HEAD.
+    workspace.git(&["add", "-A"]);
+    let adopt_commit = git_commit("adopt smells in api and web");
+    assert!(
+        adopt_commit.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&adopt_commit.stdout),
+        String::from_utf8_lossy(&adopt_commit.stderr)
+    );
+
+    // Seed both packs via doctor and confirm both snapshots coexist on the adoption commit.
+    let api_doctor = workspace.command(&["doctor", "--path", "api", "--no-prompt"]);
+    assert_eq!(api_doctor.status.code(), Some(0), "{api_doctor:?}");
+    let web_doctor = workspace.command(&["doctor", "--path", "web", "--no-prompt"]);
+    assert_eq!(web_doctor.status.code(), Some(0), "{web_doctor:?}");
+    let ledger = fs::read_to_string(workspace.path.join(".git/smells/burn-rate.jsonl")).unwrap();
+    let lines: Vec<Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|row| row["rule_pack"] == "rust-v1" && row["blocking"] == 4),
+        "{ledger}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|row| row["rule_pack"] == "typescript-v1" && row["blocking"] == 2),
+        "{ledger}"
+    );
+
+    // Introducing a new blocking smell in web is blocked by the pre-commit hook.
+    workspace.source(
+        "web/src/app.ts",
+        "export function w1(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number){return a+b+c+d+e+f+g+h;}\n\
+         export function w2(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number){return a+b+c+d+e+f+g+h;}\n\
+         export function w3(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number){return a+b+c+d+e+f+g+h;}\n",
+    );
+    workspace.git(&["add", "web/src/app.ts"]);
+    let blocked = git_commit("regress web");
+    assert!(
+        !blocked.status.success(),
+        "expected hook to block new web smell"
+    );
+
+    // Paying down blockers in both subprojects reports independent burn rates and commits cleanly.
+    workspace.source(
+        "api/src/lib.rs",
+        "pub fn r1(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n\
+         pub fn r2(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8)->u8{a+b+c+d+e+f+g+h}\n",
+    );
+    workspace.source(
+        "web/src/app.ts",
+        "export function w1(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number){return a+b+c+d+e+f+g+h;}\n",
+    );
+    workspace.git(&["add", "-A"]);
+
+    let api_check = workspace.command(&[
+        "check",
+        "--staged",
+        "--policy",
+        "api/quality-policy.json",
+        "--base",
+        "HEAD",
+    ]);
+    assert_eq!(api_check.status.code(), Some(0), "{api_check:?}");
+    let api_stdout = String::from_utf8(api_check.stdout).unwrap();
+    assert!(
+        api_stdout.contains("Blockers 4 -> 2 (-2, -50%)"),
+        "{api_stdout}"
+    );
+
+    let web_check = workspace.command(&[
+        "check",
+        "--staged",
+        "--policy",
+        "web/quality-policy.json",
+        "--base",
+        "HEAD",
+    ]);
+    assert_eq!(web_check.status.code(), Some(0), "{web_check:?}");
+    let web_stdout = String::from_utf8(web_check.stdout).unwrap();
+    assert!(
+        web_stdout.contains("Blockers 2 -> 1 (-1, -50%)"),
+        "{web_stdout}"
+    );
+
+    let paydown_commit = git_commit("pay down blockers in api and web");
+    assert!(
+        paydown_commit.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&paydown_commit.stdout),
+        String::from_utf8_lossy(&paydown_commit.stderr)
+    );
+}

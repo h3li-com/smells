@@ -419,16 +419,21 @@ fn git_root_commit(root: &Path) -> Option<String> {
         .map(|line| line.trim().to_owned())
 }
 
-fn detect_adoption_commit(root: &Path, policy_source: &ResolvedPolicy) -> Option<String> {
+fn detect_adoption_commit(
+    root: &Path,
+    policy_source: &ResolvedPolicy,
+    rule_pack: &str,
+) -> Option<String> {
     if let ResolvedPolicy::File(path) = policy_source
         && let Some(commit) = git_first_policy_commit(root, path)
     {
         return Some(commit);
     }
-    if let Some(ledger) = crate::burn_rate::ledger_path(root)
-        && let Some(first) = crate::burn_rate::load_ledger(&ledger).into_iter().next()
-    {
-        return Some(first.commit);
+    if let Some(ledger) = crate::burn_rate::ledger_path(root) {
+        let entries = crate::burn_rate::load_ledger(&ledger);
+        if let Some(first) = crate::burn_rate::origin_for_pack(&entries, rule_pack) {
+            return Some(first.commit.clone());
+        }
     }
     git_root_commit(root)
 }
@@ -525,7 +530,7 @@ pub(crate) fn diagnose(
 
 /// `text` as one shell word, single-quoted unless every character is safe unquoted,
 /// so a printed command still works when a path holds a space or a quote.
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     let safe =
         |character: char| character.is_ascii_alphanumeric() || "/._-:\\+@=,".contains(character);
     if !text.is_empty() && text.chars().all(safe) {
@@ -914,7 +919,8 @@ fn diagnose_inputs(
     ));
     let comparable = diagnostics_from_report(&report, CrapView::Comparable);
     let burndown = run_burndown(root, policy_source, options.base_ref, &comparable, checks);
-    let adoption_commit = detect_adoption_commit(root, policy_source);
+    let rule_pack = &captured.registry.rule_pack;
+    let adoption_commit = detect_adoption_commit(root, policy_source, rule_pack);
     let maturation = run_maturation(
         root,
         policy_source,
@@ -926,6 +932,7 @@ fn diagnose_inputs(
     if exit_code(checks) == 0 {
         seed_burn_rate_ledger(
             root,
+            rule_pack,
             &diagnostics,
             burndown.as_ref(),
             maturation.as_ref(),
@@ -1130,6 +1137,7 @@ fn run_maturation(
 
 fn seed_burn_rate_ledger(
     root: &Path,
+    rule_pack: &str,
     diagnostics: &Diagnostics,
     burndown: Option<&Burndown>,
     maturation: Option<&Burndown>,
@@ -1142,6 +1150,7 @@ fn seed_burn_rate_ledger(
         let snapshot = crate::burn_rate::BurnRateSnapshot {
             commit: base.base_commit.clone(),
             commit_timestamp: git_commit_timestamp(root, &base.base_commit).unwrap_or(0),
+            rule_pack: rule_pack.to_owned(),
             score: base.base_score,
             scanned_files: diagnostics.scanned_files,
             blocking: base.base_blocking,
@@ -1157,6 +1166,7 @@ fn seed_burn_rate_ledger(
         let snapshot = crate::burn_rate::BurnRateSnapshot {
             commit: head.clone(),
             commit_timestamp: git_commit_timestamp(root, "HEAD").unwrap_or(0),
+            rule_pack: rule_pack.to_owned(),
             score: diagnostics.score,
             scanned_files: diagnostics.scanned_files,
             blocking: diagnostics.blocking_findings,
@@ -3763,11 +3773,11 @@ mod tests {
         );
         assert_eq!(git_root_commit(&dir).as_deref(), Some(sha1.as_str()));
         assert_eq!(
-            detect_adoption_commit(&dir, &policy_file).as_deref(),
+            detect_adoption_commit(&dir, &policy_file, "rust-v1").as_deref(),
             Some(sha1.as_str())
         );
         assert_eq!(
-            detect_adoption_commit(&dir, &built_in).as_deref(),
+            detect_adoption_commit(&dir, &built_in, "rust-v1").as_deref(),
             Some(sha1.as_str())
         );
         assert!(diagnose(&dir, None, None, None).maturation.is_none());
@@ -3795,12 +3805,19 @@ mod tests {
         assert_eq!(mat.base_commit, sha1);
         assert_eq!(mat.blocking_delta, -1);
         let entries = crate::burn_rate::load_ledger(&ledger_file);
-        assert!(entries.iter().any(|e| e.commit == sha1 && e.is_adoption));
-        assert!(entries.iter().any(|e| e.commit == sha3 && !e.is_adoption));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.commit == sha1 && e.is_adoption && e.rule_pack == "rust-v1")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.commit == sha3 && !e.is_adoption && e.rule_pack == "rust-v1")
+        );
 
         // When base == adoption (sha1), maturation is omitted to avoid duplicating burndown.
-        let same_as_base = diagnose(&dir, None, None, Some(&sha1));
-        assert!(same_as_base.maturation.is_none());
+        assert!(diagnose(&dir, None, None, Some(&sha1)).maturation.is_none());
 
         // When diagnose fails (bad --base), ledger is NOT modified.
         let _ = fs::remove_file(&ledger_file);
@@ -3809,24 +3826,30 @@ mod tests {
         assert!(crate::burn_rate::load_ledger(&ledger_file).is_empty());
 
         let diag = report.diagnostics.as_ref().unwrap();
+        assert_dirty_and_empty_ledger_seeding(&dir, &ledger_file, diag, &sha1, &sha2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_dirty_and_empty_ledger_seeding(
+        dir: &Path,
+        ledger_file: &Path,
+        diag: &Diagnostics,
+        sha1: &str,
+        sha2: &str,
+    ) {
         fs::write(dir.join("src/lib.rs"), "pub fn dirty()->u8{1}\n").unwrap();
         let mut burn = empty_burndown("HEAD~1", true);
-        burn.base_commit = sha2.clone();
-        seed_burn_rate_ledger(&dir, diag, Some(&burn), None, Some(&sha1));
-        let dirty_entries = crate::burn_rate::load_ledger(&ledger_file);
+        burn.base_commit = sha2.to_owned();
+        seed_burn_rate_ledger(dir, "rust-v1", diag, Some(&burn), None, Some(sha1));
+        let dirty_entries = crate::burn_rate::load_ledger(ledger_file);
         assert_eq!(dirty_entries.len(), 1);
         assert_eq!(dirty_entries[0].commit, sha2);
+        assert_eq!(dirty_entries[0].rule_pack, "rust-v1");
         assert!(!dirty_entries[0].is_adoption);
 
-        let _ = fs::remove_file(&ledger_file);
-        seed_burn_rate_ledger(
-            &dir,
-            diag,
-            Some(&empty_burndown("HEAD~1", true)),
-            None,
-            None,
-        );
-        assert!(crate::burn_rate::load_ledger(&ledger_file).is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(ledger_file);
+        let empty = empty_burndown("HEAD~1", true);
+        seed_burn_rate_ledger(dir, "rust-v1", diag, Some(&empty), None, None);
+        assert!(crate::burn_rate::load_ledger(ledger_file).is_empty());
     }
 }

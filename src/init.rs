@@ -14,22 +14,6 @@ use std::{
 use crate::{doctor, input};
 
 const GITIGNORE_ARTIFACTS: [&str; 3] = ["smells-findings.log", "smells-report.json", "lcov.info"];
-const HOOK_COMMAND: &str = "smells check --staged --base HEAD";
-const HOOK_BODY: &str = "\
-if git rev-parse --verify HEAD >/dev/null 2>&1; then
-    smells check --staged --base HEAD
-else
-    smells check --staged
-fi";
-const NEW_HOOK_SCRIPT: &str = "\
-#!/bin/sh
-set -eu
-if git rev-parse --verify HEAD >/dev/null 2>&1; then
-    smells check --staged --base HEAD
-else
-    smells check --staged
-fi
-";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct InitOptions {
@@ -57,6 +41,7 @@ pub(crate) enum HookAction {
 pub(crate) struct HookOutcome {
     pub path: PathBuf,
     pub action: HookAction,
+    pub command: String,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -220,53 +205,113 @@ fn git_pre_commit_hook_path(root: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+fn repo_relative_policy(root: &Path) -> Option<String> {
+    let repo_root = input::repository_root_of(root)
+        .ok()
+        .and_then(|path| fs::canonicalize(path).ok())?;
+    let target = fs::canonicalize(root).ok()?;
+    let rel = target.strip_prefix(&repo_root).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(
+        rel.join("quality-policy.json")
+            .to_string_lossy()
+            .replace('\\', "/"),
+    )
+}
+
+fn policy_flag(policy_rel: Option<&str>) -> String {
+    match policy_rel {
+        Some(rel) => format!(" --policy {}", doctor::shell_word(rel)),
+        None => String::new(),
+    }
+}
+
+fn hook_command(policy_rel: Option<&str>) -> String {
+    format!(
+        "smells check --staged{} --base HEAD",
+        policy_flag(policy_rel)
+    )
+}
+
+fn hook_body(policy_rel: Option<&str>) -> String {
+    let flag = policy_flag(policy_rel);
+    format!(
+        "if git rev-parse --verify HEAD >/dev/null 2>&1; then\n    smells check --staged{flag} --base HEAD\nelse\n    smells check --staged{flag}\nfi"
+    )
+}
+
+fn hook_already_runs(existing: &str, policy_rel: Option<&str>) -> bool {
+    match policy_rel {
+        Some(rel) => existing.contains(&format!("--policy {}", doctor::shell_word(rel))),
+        None => existing.contains("smells"),
+    }
+}
+
 fn install_pre_commit_hook(root: &Path, force: bool) -> Result<HookOutcome, String> {
     let hook_path = git_pre_commit_hook_path(root)?;
+    let policy_rel = repo_relative_policy(root);
+    let command = hook_command(policy_rel.as_deref());
     if !hook_path.exists() {
-        return create_new_hook(hook_path);
+        return create_new_hook(hook_path, policy_rel.as_deref(), command);
     }
     let existing = fs::read_to_string(&hook_path)
         .map_err(|error| format!("cannot read {}: {error}", hook_path.display()))?;
-    if existing.contains("smells") {
+    if hook_already_runs(&existing, policy_rel.as_deref()) {
         return Ok(HookOutcome {
             path: hook_path,
             action: HookAction::AlreadyConfigured,
+            command,
         });
     }
-    if !force {
+    if !force && !existing.contains("smells") {
         return Err(format!(
-            "{} already exists and does not mention smells; add `{HOOK_COMMAND}` to it or rerun with --force to append",
+            "{} already exists and does not mention smells; add `{command}` to it or rerun with --force to append",
             hook_path.display()
         ));
     }
-    append_to_existing_hook(hook_path, existing)
+    append_to_existing_hook(hook_path, existing, policy_rel.as_deref(), command)
 }
 
-fn create_new_hook(hook_path: PathBuf) -> Result<HookOutcome, String> {
+fn create_new_hook(
+    hook_path: PathBuf,
+    policy_rel: Option<&str>,
+    command: String,
+) -> Result<HookOutcome, String> {
     if let Some(parent) = hook_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    fs::write(&hook_path, NEW_HOOK_SCRIPT)
+    let script = format!("#!/bin/sh\nset -eu\n{}\n", hook_body(policy_rel));
+    fs::write(&hook_path, script)
         .map_err(|error| format!("cannot write {}: {error}", hook_path.display()))?;
     make_executable(&hook_path)?;
     Ok(HookOutcome {
         path: hook_path,
         action: HookAction::Created,
+        command,
     })
 }
 
-fn append_to_existing_hook(hook_path: PathBuf, mut updated: String) -> Result<HookOutcome, String> {
+fn append_to_existing_hook(
+    hook_path: PathBuf,
+    mut updated: String,
+    policy_rel: Option<&str>,
+    command: String,
+) -> Result<HookOutcome, String> {
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    let _ = writeln!(updated, "\n# smells pre-commit gate\n{HOOK_BODY}");
+    let body = hook_body(policy_rel);
+    let _ = writeln!(updated, "\n# smells pre-commit gate\n{body}");
     fs::write(&hook_path, updated)
         .map_err(|error| format!("cannot write {}: {error}", hook_path.display()))?;
     make_executable(&hook_path)?;
     Ok(HookOutcome {
         path: hook_path,
         action: HookAction::Appended,
+        command,
     })
 }
 
@@ -316,8 +361,8 @@ fn gitignore_summary_line(outcome: &InitOutcome) -> String {
 
 fn hook_summary_line(hook: &HookOutcome) -> String {
     match hook.action {
-        HookAction::Created => format!("installed {} ({HOOK_COMMAND})", hook.path.display()),
-        HookAction::Appended => format!("appended `{HOOK_COMMAND}` to {}", hook.path.display()),
+        HookAction::Created => format!("installed {} ({})", hook.path.display(), hook.command),
+        HookAction::Appended => format!("appended `{}` to {}", hook.command, hook.path.display()),
         HookAction::AlreadyConfigured => format!("{} already runs smells", hook.path.display()),
     }
 }
@@ -434,33 +479,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn hook_opts(path: &Path, rule_pack: Option<&str>, force: bool) -> InitOptions {
+        InitOptions {
+            path: path.to_path_buf(),
+            rule_pack: rule_pack.map(str::to_owned),
+            hook: true,
+            force,
+        }
+    }
+
     #[test]
     fn init_hook_installs_respects_existing_and_requires_git() {
         let dir = temp_dir("hook");
         fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        let no_git = apply(&InitOptions {
-            path: dir.clone(),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap_err();
+        let no_git = apply(&hook_opts(&dir, None, false)).unwrap_err();
         assert!(no_git.contains("requires a Git repository"), "{no_git}");
         // Failing closed on --hook must not leave a half-written policy behind.
         assert!(!dir.join("quality-policy.json").exists());
 
         init_git(&dir);
-        let installed = apply(&InitOptions {
-            path: dir.clone(),
-            rule_pack: Some("rust-v1".into()),
-            hook: true,
-            force: false,
-        })
-        .unwrap();
+        let opts = hook_opts(&dir, Some("rust-v1"), false);
+        let installed = apply(&opts).unwrap();
         let hook = installed.hook.as_ref().unwrap();
         assert_eq!(hook.action, HookAction::Created);
+        assert_eq!(hook.command, "smells check --staged --base HEAD");
         let hook_text = fs::read_to_string(&hook.path).unwrap();
-        assert_eq!(hook_text, NEW_HOOK_SCRIPT);
+        assert_eq!(
+            hook_text,
+            "#!/bin/sh\nset -eu\nif git rev-parse --verify HEAD >/dev/null 2>&1; then\n    smells check --staged --base HEAD\nelse\n    smells check --staged\nfi\n"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -469,77 +516,31 @@ mod tests {
                 0
             );
         }
-        let formatted = format_outcome(
-            &installed,
-            &InitOptions {
-                path: dir.clone(),
-                rule_pack: Some("rust-v1".into()),
-                hook: true,
-                force: false,
-            },
-        );
+        let formatted = format_outcome(&installed, &opts);
         assert!(formatted.contains("installed "), "{formatted}");
         assert!(!formatted.contains("--hook"), "{formatted}");
 
         // Rerunning reports already configured.
-        let again = apply(&InitOptions {
-            path: dir.clone(),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap();
+        let rerun_opts = hook_opts(&dir, None, false);
+        let again = apply(&rerun_opts).unwrap();
         assert_eq!(
             again.hook.as_ref().unwrap().action,
             HookAction::AlreadyConfigured
         );
-        assert!(
-            format_outcome(
-                &again,
-                &InitOptions {
-                    path: dir.clone(),
-                    rule_pack: None,
-                    hook: true,
-                    force: false,
-                }
-            )
-            .contains("already runs smells")
-        );
+        assert!(format_outcome(&again, &rerun_opts).contains("already runs smells"));
 
         // Existing foreign hook fails closed without --force and appends with --force.
         fs::write(&hook.path, "#!/bin/sh\necho custom").unwrap();
-        let conflict = apply(&InitOptions {
-            path: dir.clone(),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap_err();
+        let conflict = apply(&rerun_opts).unwrap_err();
         assert!(conflict.contains("does not mention smells"), "{conflict}");
 
-        let appended = apply(&InitOptions {
-            path: dir.clone(),
-            rule_pack: None,
-            hook: true,
-            force: true,
-        })
-        .unwrap();
+        let force_opts = hook_opts(&dir, None, true);
+        let appended = apply(&force_opts).unwrap();
         assert_eq!(appended.hook.as_ref().unwrap().action, HookAction::Appended);
         let after = fs::read_to_string(&hook.path).unwrap();
         assert!(after.starts_with("#!/bin/sh\necho custom\n\n# smells pre-commit gate\n"));
-        assert!(after.contains(HOOK_COMMAND));
-        assert!(
-            format_outcome(
-                &appended,
-                &InitOptions {
-                    path: dir.clone(),
-                    rule_pack: None,
-                    hook: true,
-                    force: true,
-                }
-            )
-            .contains("appended ")
-        );
+        assert!(after.contains("smells check --staged --base HEAD"));
+        assert!(format_outcome(&appended, &force_opts).contains("appended "));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -692,6 +693,117 @@ mod tests {
         let err = update_gitignore(&broken).unwrap_err();
         assert!(err.contains("cannot read"), "{err}");
         let _ = fs::remove_dir_all(&broken);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_monorepo_subprojects_pass_policy_and_append_cleanly() {
+        let dir = temp_dir("monorepo");
+        init_git(&dir);
+        fs::create_dir_all(dir.join("api")).unwrap();
+        fs::write(dir.join("api/Cargo.toml"), "[package]\nname = \"api\"\n").unwrap();
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/package.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("my svc")).unwrap();
+        fs::write(
+            dir.join("my svc/pyproject.toml"),
+            "[project]\nname = \"svc\"\n",
+        )
+        .unwrap();
+
+        let api = apply(&InitOptions {
+            path: dir.join("api"),
+            rule_pack: None,
+            hook: true,
+            force: false,
+        })
+        .unwrap();
+        let api_hook = api.hook.as_ref().unwrap();
+        assert_eq!(api_hook.action, HookAction::Created);
+        assert_eq!(
+            api_hook.command,
+            "smells check --staged --policy api/quality-policy.json --base HEAD"
+        );
+        let script = fs::read_to_string(&api_hook.path).unwrap();
+        assert!(
+            script.contains("smells check --staged --policy api/quality-policy.json --base HEAD")
+        );
+        assert!(script.contains("smells check --staged --policy api/quality-policy.json\n"));
+
+        // Second subproject appends to the existing smells hook without requiring --force.
+        let web = apply(&InitOptions {
+            path: dir.join("web"),
+            rule_pack: None,
+            hook: true,
+            force: false,
+        })
+        .unwrap();
+        let web_hook = web.hook.as_ref().unwrap();
+        assert_eq!(web_hook.action, HookAction::Appended);
+        assert_eq!(
+            web_hook.command,
+            "smells check --staged --policy web/quality-policy.json --base HEAD"
+        );
+        let formatted_web = format_outcome(
+            &web,
+            &InitOptions {
+                path: dir.join("web"),
+                rule_pack: None,
+                hook: true,
+                force: false,
+            },
+        );
+        assert!(
+            formatted_web.contains(
+                "appended `smells check --staged --policy web/quality-policy.json --base HEAD`"
+            ),
+            "{formatted_web}"
+        );
+
+        // Rerunning an already-wired subproject is idempotent.
+        let api_again = apply(&InitOptions {
+            path: dir.join("api"),
+            rule_pack: None,
+            hook: true,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(
+            api_again.hook.as_ref().unwrap().action,
+            HookAction::AlreadyConfigured
+        );
+
+        // Subproject paths with spaces are shell-quoted cleanly.
+        let svc = apply(&InitOptions {
+            path: dir.join("my svc"),
+            rule_pack: None,
+            hook: true,
+            force: false,
+        })
+        .unwrap();
+        assert_eq!(svc.hook.as_ref().unwrap().action, HookAction::Appended);
+        let full_script = fs::read_to_string(&api_hook.path).unwrap();
+        assert!(
+            full_script.contains(
+                "smells check --staged --policy 'my svc/quality-policy.json' --base HEAD"
+            ),
+            "{full_script}"
+        );
+
+        // Unrelated foreign hook still fails closed and names the exact subproject command.
+        fs::write(&api_hook.path, "#!/bin/sh\necho custom\n").unwrap();
+        let err = apply(&InitOptions {
+            path: dir.join("api"),
+            rule_pack: None,
+            hook: true,
+            force: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("smells check --staged --policy api/quality-policy.json --base HEAD"),
+            "{err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

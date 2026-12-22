@@ -21,6 +21,8 @@ const LEDGER_GIT_PATH: &str = "smells/burn-rate.jsonl";
 pub(crate) struct BurnRateSnapshot {
     pub commit: String,
     pub commit_timestamp: u64,
+    #[serde(default)]
+    pub rule_pack: String,
     pub score: u8,
     pub scanned_files: usize,
     pub blocking: usize,
@@ -80,8 +82,22 @@ pub(crate) fn load_ledger(path: &Path) -> Vec<BurnRateSnapshot> {
         .collect()
 }
 
-/// Inserts or updates a commit snapshot, keeping entries ordered by commit timestamp
-/// so `entries[0]` is always the earliest recorded baseline.
+fn matches_pack(entry: &BurnRateSnapshot, rule_pack: &str) -> bool {
+    entry.rule_pack == rule_pack || entry.rule_pack.is_empty()
+}
+
+/// Returns the earliest recorded baseline matching `rule_pack` (or a legacy
+/// snapshot recorded before per-rule-pack scoping existed).
+pub(crate) fn origin_for_pack<'a>(
+    entries: &'a [BurnRateSnapshot],
+    rule_pack: &str,
+) -> Option<&'a BurnRateSnapshot> {
+    entries.iter().find(|entry| matches_pack(entry, rule_pack))
+}
+
+/// Inserts or updates a `(commit, rule_pack)` snapshot, keeping entries ordered
+/// by commit timestamp so `origin_for_pack` always returns the earliest baseline
+/// for that rule pack.
 pub(crate) fn upsert_snapshot(
     entries: &mut Vec<BurnRateSnapshot>,
     snapshot: BurnRateSnapshot,
@@ -89,7 +105,7 @@ pub(crate) fn upsert_snapshot(
 ) {
     if let Some(existing) = entries
         .iter_mut()
-        .find(|entry| entry.commit == snapshot.commit)
+        .find(|entry| entry.commit == snapshot.commit && matches_pack(entry, &snapshot.rule_pack))
     {
         if overwrite_existing {
             *existing = snapshot;
@@ -156,11 +172,13 @@ fn track_ratchet_check(
     let path = ledger_path(root)?;
     let mut entries = load_ledger(&path);
     let files = report.scanned_files.len();
+    let rule_pack = crate::report::rule_pack(report);
     if !ratchet.reference_commit.is_empty() {
         let ref_snapshot = BurnRateSnapshot {
             commit: ratchet.reference_commit.clone(),
             commit_timestamp: crate::doctor::git_commit_timestamp(root, &ratchet.reference_commit)
                 .unwrap_or(0),
+            rule_pack: rule_pack.to_owned(),
             score: crate::doctor::health_score(
                 files,
                 ratchet.reference_blockers,
@@ -175,7 +193,7 @@ fn track_ratchet_check(
         upsert_snapshot(&mut entries, ref_snapshot, false);
         let _ = save_ledger(&path, &entries);
     }
-    let origin = entries.first()?;
+    let origin = origin_for_pack(&entries, rule_pack)?;
     let current = BurnRateSnapshot {
         commit: if staged {
             "staged".into()
@@ -183,6 +201,7 @@ fn track_ratchet_check(
             crate::doctor::git_rev_parse(root, "HEAD").unwrap_or_default()
         },
         commit_timestamp: crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0),
+        rule_pack: rule_pack.to_owned(),
         score: crate::doctor::health_score(
             files,
             ratchet.candidate_blockers,
@@ -212,9 +231,11 @@ fn track_working_tree_check(
     let head = crate::doctor::git_rev_parse(root, "HEAD")?;
     let head_ts = crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0);
     let files = report.scanned_files.len();
+    let rule_pack = crate::report::rule_pack(report);
     let current = BurnRateSnapshot {
         commit: head.clone(),
         commit_timestamp: head_ts,
+        rule_pack: rule_pack.to_owned(),
         score: crate::doctor::health_score(
             files,
             report.summary.blocking_findings,
@@ -232,7 +253,7 @@ fn track_working_tree_check(
         upsert_snapshot(&mut entries, current.clone(), true);
         let _ = save_ledger(&path, &entries);
     }
-    let origin = entries.first()?;
+    let origin = origin_for_pack(&entries, rule_pack)?;
     let changed = origin.commit != head
         || origin.blocking != current.blocking
         || origin.review != current.review;
@@ -464,6 +485,7 @@ mod tests {
         BurnRateSnapshot {
             commit: commit.into(),
             commit_timestamp: ts,
+            rule_pack: "rust-v1".into(),
             score: crate::doctor::health_score(50, blocking, review),
             scanned_files: 50,
             blocking,
@@ -558,6 +580,27 @@ mod tests {
         assert!(!format_finding_log_line(&steady).contains("| pace:"));
     }
 
+    fn make_test_report(
+        blocking: usize,
+        review: usize,
+        ratchet: Option<crate::core::ratchet::RatchetSummary>,
+    ) -> crate::report::Report {
+        let policy_text = include_str!("../examples/quality-policy.json");
+        let registry = crate::policy::registry_for_policy(policy_text).unwrap();
+        let policy = crate::policy::parse(policy_text, &registry).unwrap();
+        let mut report = crate::report::Report::new(
+            &registry,
+            &policy,
+            "working_tree",
+            &[],
+            &crate::core::model::History::default(),
+        );
+        report.summary.blocking_findings = blocking;
+        report.summary.review_signals = review;
+        report.ratchet = ratchet;
+        report
+    }
+
     #[test]
     fn track_check_handles_working_tree_dirty_clean_and_ratchet_commits() {
         let dir =
@@ -580,40 +623,24 @@ mod tests {
         git(&["commit", "-q", "-m", "c1"]);
         let sha1 = crate::doctor::git_rev_parse(&dir, "HEAD").unwrap();
 
-        let make_report =
-            |blocking: usize,
-             review: usize,
-             ratchet: Option<crate::core::ratchet::RatchetSummary>| {
-                let policy_text = include_str!("../examples/quality-policy.json");
-                let registry = crate::policy::registry_for_policy(policy_text).unwrap();
-                let policy = crate::policy::parse(policy_text, &registry).unwrap();
-                let mut report = crate::report::Report::new(
-                    &registry,
-                    &policy,
-                    "working_tree",
-                    &[],
-                    &crate::core::model::History::default(),
-                );
-                report.summary.blocking_findings = blocking;
-                report.summary.review_signals = review;
-                report.ratchet = ratchet;
-                report
-            };
-
         // First clean working-tree scan records sha1 and returns None (unchanged from self).
-        let r1 = make_report(4, 2, None);
+        let r1 = make_test_report(4, 2, None);
         assert_eq!(track_check(&dir, &r1, false), None);
-        assert_eq!(load_ledger(&ledger_path(&dir).unwrap()).len(), 1);
+        let entries = load_ledger(&ledger_path(&dir).unwrap());
+        assert_eq!(
+            (entries.len(), entries[0].rule_pack.as_str()),
+            (1, "rust-v1")
+        );
 
         // Dirty edit with fewer blockers returns trajectory without overwriting sha1.
         fs::write(dir.join("src/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
-        let r_dirty = make_report(3, 2, None);
+        let r_dirty = make_test_report(3, 2, None);
         let dirty_traj = track_check(&dir, &r_dirty, false).unwrap();
         assert_eq!(dirty_traj.blocking_delta, -1);
         assert_eq!(load_ledger(&ledger_path(&dir).unwrap())[0].blocking, 4);
 
         // Dirty edit changing only review signals also returns trajectory.
-        let r_review = make_report(4, 1, None);
+        let r_review = make_test_report(4, 1, None);
         assert_eq!(
             track_check(&dir, &r_review, false).unwrap().review_delta,
             -1
@@ -623,7 +650,7 @@ mod tests {
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "c2"]);
         let sha2 = crate::doctor::git_rev_parse(&dir, "HEAD").unwrap();
-        let r2 = make_report(4, 2, None);
+        let r2 = make_test_report(4, 2, None);
         let c2_traj = track_check(&dir, &r2, false).unwrap();
         assert_eq!(c2_traj.commits_elapsed, 1);
         assert_eq!(c2_traj.origin_commit, sha1);
@@ -647,7 +674,7 @@ mod tests {
             policy_changed: false,
             policy_weakened_rules: Vec::new(),
         };
-        let r_staged = make_report(0, 2, Some(ratchet.clone()));
+        let r_staged = make_test_report(0, 2, Some(ratchet.clone()));
         let staged_traj = track_check(&dir, &r_staged, true).unwrap();
         assert_eq!(staged_traj.commits_elapsed, 2);
         assert_eq!(staged_traj.blocking_delta, -2);
@@ -662,7 +689,7 @@ mod tests {
 
         // Empty ledger with empty reference_commit returns None.
         fs::remove_file(ledger_path(&dir).unwrap()).unwrap();
-        let empty_ref = make_report(
+        let empty_ref = make_test_report(
             0,
             2,
             Some(crate::core::ratchet::RatchetSummary {
@@ -708,5 +735,49 @@ mod tests {
         assert!(path.is_file());
         assert_eq!(load_ledger(&path), recorded);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_isolates_rule_packs_and_reads_legacy_entries() {
+        let mut entries = Vec::new();
+        let rust = snapshot("aaa", 100, 50, 10);
+        let mut ts = snapshot("aaa", 100, 10, 2);
+        ts.rule_pack = "typescript-v1".into();
+        upsert_snapshot(&mut entries, rust, true);
+        upsert_snapshot(&mut entries, ts, true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(origin_for_pack(&entries, "rust-v1").unwrap().blocking, 50);
+        assert_eq!(
+            origin_for_pack(&entries, "typescript-v1").unwrap().blocking,
+            10
+        );
+        assert_eq!(origin_for_pack(&entries, "python-v1"), None);
+
+        // Updating one pack on the same commit leaves the other pack untouched.
+        let mut ts_updated = snapshot("aaa", 100, 8, 1);
+        ts_updated.rule_pack = "typescript-v1".into();
+        upsert_snapshot(&mut entries, ts_updated, true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(origin_for_pack(&entries, "rust-v1").unwrap().blocking, 50);
+        assert_eq!(
+            origin_for_pack(&entries, "typescript-v1").unwrap().blocking,
+            8
+        );
+
+        // Legacy ledger lines without `rule_pack` still deserialize and upgrade in place.
+        let legacy: BurnRateSnapshot = serde_json::from_str(
+            r#"{"commit":"legacy1","commit_timestamp":50,"score":90,"scanned_files":10,"blocking":3,"review":1,"ignored":0}"#,
+        )
+        .unwrap();
+        assert!(legacy.rule_pack.is_empty());
+        let mut legacy_entries = vec![legacy];
+        assert_eq!(
+            origin_for_pack(&legacy_entries, "rust-v1").unwrap().commit,
+            "legacy1"
+        );
+        let upgraded = snapshot("legacy1", 50, 3, 1);
+        upsert_snapshot(&mut legacy_entries, upgraded, true);
+        assert_eq!(legacy_entries.len(), 1);
+        assert_eq!(legacy_entries[0].rule_pack, "rust-v1");
     }
 }
