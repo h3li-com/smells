@@ -2723,7 +2723,7 @@ fn rust_duplicate_budget_still_fails_closed_for_too_many_exact_candidates() {
             .iter()
             .any(|error| {
                 error
-                    == "rule rust.duplicate_functions: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1"
+                    == "rule rust.duplicate_functions: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
             })
     );
 }
@@ -4845,4 +4845,87 @@ fn monorepo_init_hook_gates_multiple_subprojects_and_scopes_burn_rate_per_pack()
         String::from_utf8_lossy(&paydown_commit.stdout),
         String::from_utf8_lossy(&paydown_commit.stderr)
     );
+}
+
+#[test]
+fn subproject_staged_scan_reads_only_the_policy_folder_like_check_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "smells-monorepo-scope-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("api")).unwrap();
+    fs::create_dir_all(dir.join("tools")).unwrap();
+    fs::write(
+        dir.join("api/pyproject.toml"),
+        "[project]\nname = \"api\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("api/app.py"), "def ok(a):\n    return a\n").unwrap();
+    // A sibling folder the api policy does not govern.
+    fs::write(
+        dir.join("tools/gen.py"),
+        "def outside(a, b, c, d, e, f, g, h, i):\n    return a\n",
+    )
+    .unwrap();
+    let workspace = Workspace { path: dir };
+    workspace.git(&["init", "--quiet"]);
+    workspace.git(&["config", "user.email", "mono@example.com"]);
+    workspace.git(&["config", "user.name", "Mono"]);
+    let init = workspace.command(&["init", "--path", "api", "--hook"]);
+    assert_eq!(init.status.code(), Some(0));
+    workspace.git(&["add", "-A"]);
+    let commit = |message: &str| {
+        Command::new("git")
+            .args(["commit", "-q", "-m", message])
+            .current_dir(&workspace.path)
+            .env("PATH", hook_path_env())
+            .env("SMELLS_NO_PROMPT", "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let adopt = commit("adopt");
+    assert!(
+        adopt.status.success(),
+        "tools/ is outside the api policy: {}",
+        String::from_utf8_lossy(&adopt.stdout)
+    );
+
+    fs::write(
+        workspace.path.join("api/app.py"),
+        "def ok(a):\n    return a\n\n\ndef bad(a, b, c, d, e, f, g, h, i):\n    return a\n",
+    )
+    .unwrap();
+    workspace.git(&["add", "api/app.py"]);
+    let summary = |output: &Output| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find(|line| line.starts_with("Scan summary"))
+            .map(|line| line.split(" | errors").next().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    let staged = workspace.command(&["check", "--staged", "--policy", "api/quality-policy.json"]);
+    let path = workspace.command(&["check", "--path", "api", "--no-prompt"]);
+    assert_eq!(staged.status.code(), Some(1));
+    assert_eq!(summary(&staged), summary(&path));
+    assert!(
+        summary(&staged).contains("blocking: 1 |"),
+        "{}",
+        summary(&staged)
+    );
+    let staged_text = String::from_utf8_lossy(&staged.stdout);
+    assert!(staged_text.contains("| app.py:5:1 "), "{staged_text}");
+    assert!(!staged_text.contains("gen.py"), "{staged_text}");
+
+    let regress = commit("regress");
+    let regress_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&regress.stdout),
+        String::from_utf8_lossy(&regress.stderr)
+    );
+    assert_eq!(regress.status.code(), Some(1), "{regress_text}");
+    assert!(regress_text.contains("Blocked: 1 new"), "{regress_text}");
+    assert!(regress_text.contains("legacy: 0 |"), "{regress_text}");
 }

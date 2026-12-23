@@ -4,6 +4,42 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- Scope `smells check --staged --policy <dir>/<policy>.json` to the policy's folder, the
+  same way `smells check --path <dir>` is scoped. Monorepo pre-commit hooks used to scan
+  every staged source of that language in the whole repository with one subproject's
+  policy, so the hook reported more blockers than `smells check --path <dir>` (595 vs
+  574 on a real Python backend). Staged paths, provider evidence, coverage, and the
+  `--base` reference are now read relative to the policy folder.
+- `smells init` reuses the single standard policy file already in the target folder
+  (`smells-policy.json`, `<language>-quality-policy.json`, or `quality-policy.json`)
+  and points the hook at it, instead of writing a second `quality-policy.json` that
+  made the next `smells doctor` fail with "multiple policy files found". Several
+  standard policy files in one folder now make `init` stop and name them.
+- `smells check` without `--policy` now finds the same standard policy files as
+  `smells doctor` and `smells init` (`quality-policy.json`, `smells-policy.json`, and
+  `<language>-quality-policy.json`) instead of only `quality-policy.json`, so a
+  repository whose policy is `smells-policy.json` no longer gets told to run
+  `smells init` right after running it. Several standard files stop the scan and name them.
+- `smells init` checks a policy it keeps. When the scanner would reject it (for
+  example a stale `scanner_version` pin), `init` prints `✗ policy` with the reason and
+  the exact `smells init --path <dir> --force` command, and exits 2 instead of
+  showing a green tick and suggesting a `doctor` run that fails.
+- The `smells check` verdict line splits non-blocking CRAP estimates out of the review
+  count (`650 non-blocking review signal(s) + 1186 CRAP estimate(s)`), so it uses the
+  same review number as the burn-rate line printed under it.
+- `maximum_pairs budget exceeded` scan errors now name the policy key that completes
+  the scan (`raise limits.maximum_pairs in the policy file or scan a narrower --path`).
+- Non-UTF-8 source errors still fail closed, and now say how to proceed: convert the
+  file to UTF-8 or add its folder name to `exclude_directories` in the policy file.
+- Policy rule contract drift now lists every drifted rule with its policy and scanner
+  version (or parameter keys) in one error, instead of stopping at the first rule, and
+  says how to fix it (`smells rules` or `smells init --force`).
+- On a commit the hook blocks, the burn-rate line now reads `Burn rate if this commit
+  landed (...)`. The blocked commit is never recorded, so the line no longer looks like
+  recorded history that disagrees with the ledger.
+- Burn-rate ETAs past 1000 commits now read `over 1000 commits to 0 review at this
+  pace` instead of a falsely precise count such as `~28645 commits`.
+
 ## 0.7.0 - 2026-12-18
 
 - Add lifetime repo-maturation burn rate across pre-commit hooks, `smells check`,

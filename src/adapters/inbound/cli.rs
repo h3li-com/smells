@@ -390,17 +390,22 @@ const DEFAULT_LOG: &str = "smells-findings.log";
 /// How many errors and blocking findings the short summary names before the log.
 const SUMMARY_ISSUES: usize = 3;
 
-/// Uses `--policy` when given, otherwise `quality-policy.json` in `root`; a missing
-/// default is an error so an unconfigured repository never scans with no policy.
+/// Uses `--policy` when given, otherwise the one standard policy file in `root`
+/// (the same files `smells doctor` and `smells init` discover). A missing or
+/// ambiguous default is an error so a scan never guesses its policy.
 fn policy_or_default(explicit: Option<PathBuf>, root: &Path) -> Result<PathBuf, CommandError> {
     if let Some(path) = explicit {
         return Ok(path);
     }
-    let path = root.join(DEFAULT_POLICY);
-    if path.is_file() {
-        return Ok(path);
+    match crate::doctor::standard_policy_files(root).as_slice() {
+        [single] => Ok(root.join(single)),
+        [] => Err(CommandError::MissingPolicy(root.to_path_buf())),
+        found => Err(CommandError::Invalid(format!(
+            "multiple policy files found in {} ({}); pass --policy FILE",
+            root.display(),
+            found.join(", ")
+        ))),
     }
-    Err(CommandError::MissingPolicy(root.to_path_buf()))
 }
 
 /// Validates the source flags and returns the scan root, `.` unless `--path` or `--staged` is given.
@@ -1006,7 +1011,22 @@ struct VerdictCounts {
     errors: usize,
     blocking: usize,
     review: usize,
+    /// Non-blocking CRAP estimates inside `review`. Split out so the verdict uses
+    /// the same review count as the burn-rate line printed under it.
+    crap_estimates: usize,
     ignored: usize,
+}
+
+/// `review` as the burn rate counts it, plus any CRAP estimates kept apart.
+fn review_phrase(counts: VerdictCounts, noun: &str) -> String {
+    let comparable = counts.review.saturating_sub(counts.crap_estimates);
+    if counts.crap_estimates == 0 {
+        return format!("{comparable} {noun}");
+    }
+    format!(
+        "{comparable} {noun} + {} CRAP estimate(s)",
+        counts.crap_estimates
+    )
 }
 
 fn verdict_explanation(
@@ -1024,14 +1044,17 @@ fn verdict_explanation(
     }
     if counts.blocking > 0 {
         return format!(
-            "Blocked: {} blocking smell(s) found ({} review, {} ignored).",
-            counts.blocking, counts.review, counts.ignored
+            "Blocked: {} blocking smell(s) found ({}, {} ignored).",
+            counts.blocking,
+            review_phrase(counts, "review"),
+            counts.ignored
         );
     }
     if counts.review > 0 {
         return format!(
-            "Passed: 0 blocking smells ({} non-blocking review signal(s), {} ignored).",
-            counts.review, counts.ignored
+            "Passed: 0 blocking smells ({}, {} ignored).",
+            review_phrase(counts, "non-blocking review signal(s)"),
+            counts.ignored
         );
     }
     format!(
@@ -1064,6 +1087,20 @@ fn ratchet_verdict_explanation(
     )
 }
 
+/// A ratchet scan that blocks never lands, so its trajectory is only what the
+/// commit would do; say so instead of presenting it as recorded history.
+fn hook_burn_rate_line(
+    trajectory: &burn_rate::BurnRateTrajectory,
+    counts: VerdictCounts,
+    ratchet: bool,
+) -> String {
+    if ratchet && (counts.blocking > 0 || counts.errors > 0) {
+        burn_rate::format_terminal_line_labeled(trajectory, "Burn rate if this commit landed")
+    } else {
+        burn_rate::format_terminal_line(trajectory)
+    }
+}
+
 fn print_hook_summary(
     report: &report::Report,
     log_path: &std::path::Path,
@@ -1073,11 +1110,18 @@ fn print_hook_summary(
         errors: report.summary.error_count,
         blocking: report.summary.blocking_findings,
         review: report.summary.review_signals,
+        crap_estimates: report
+            .summary
+            .review_signals
+            .saturating_sub(burn_rate::comparable_review_count(report)),
         ignored: report.summary.ignored_findings,
     };
     println!("{}", verdict_explanation(counts, report.ratchet.as_ref()));
     if let Some(trajectory) = &report.burn_rate {
-        println!("{}", burn_rate::format_terminal_line(trajectory));
+        println!(
+            "{}",
+            hook_burn_rate_line(trajectory, counts, report.ratchet.is_some())
+        );
     }
     println!(
         "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
@@ -1197,6 +1241,36 @@ fn execute(parsed: Command, scanner: &dyn Scanner) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_policy_is_the_one_standard_policy_file_doctor_and_init_find() {
+        let root =
+            std::env::temp_dir().join(format!("smells-default-policy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(matches!(
+            policy_or_default(None, &root),
+            Err(CommandError::MissingPolicy(_))
+        ));
+        fs::write(root.join("smells-policy.json"), "{}").unwrap();
+        assert_eq!(
+            policy_or_default(None, &root).unwrap(),
+            root.join("smells-policy.json")
+        );
+        fs::write(root.join("quality-policy.json"), "{}").unwrap();
+        let Err(CommandError::Invalid(message)) = policy_or_default(None, &root) else {
+            panic!("two standard policy files must be ambiguous");
+        };
+        assert!(
+            message.contains("(quality-policy.json, smells-policy.json); pass --policy FILE"),
+            "{message}"
+        );
+        assert_eq!(
+            policy_or_default(Some(PathBuf::from("x.json")), &root).unwrap(),
+            PathBuf::from("x.json")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn arguments(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).into()).collect()
@@ -1481,11 +1555,54 @@ mod tests {
     }
 
     #[test]
+    fn blocked_ratchet_burn_rate_is_labeled_as_a_projection() {
+        let snap = |commit: &str, blocking| crate::burn_rate::BurnRateSnapshot {
+            commit: commit.into(),
+            commit_timestamp: 0,
+            rule_pack: "python-v1".into(),
+            score: 50,
+            scanned_files: 10,
+            blocking,
+            review: 5,
+            ignored: 0,
+            is_adoption: false,
+        };
+        let trajectory = burn_rate::trajectory_between(
+            "baseline",
+            &snap("abcdef1", 99),
+            &snap("1234567", 100),
+            3,
+            0,
+        );
+        let counts = VerdictCounts {
+            errors: 0,
+            blocking: 1,
+            review: 0,
+            crap_estimates: 0,
+            ignored: 0,
+        };
+        assert!(hook_burn_rate_line(&trajectory, counts, true)
+            .starts_with("Burn rate if this commit landed (since baseline abcdef1, across 3 commits): Blockers 99 -> 100"));
+        assert!(
+            hook_burn_rate_line(&trajectory, counts, false)
+                .starts_with("Burn rate (since baseline")
+        );
+        let passed = VerdictCounts {
+            blocking: 0,
+            ..counts
+        };
+        assert!(
+            hook_burn_rate_line(&trajectory, passed, true).starts_with("Burn rate (since baseline")
+        );
+    }
+
+    #[test]
     fn verdict_explanation_covers_clean_review_blocked_error_and_ratchet_states() {
         let base = VerdictCounts {
             errors: 0,
             blocking: 0,
             review: 0,
+            crap_estimates: 0,
             ignored: 0,
         };
         assert_eq!(
@@ -1502,6 +1619,17 @@ mod tests {
                 None
             ),
             "Passed: 0 blocking smells (3 non-blocking review signal(s), 1 ignored)."
+        );
+        assert_eq!(
+            verdict_explanation(
+                VerdictCounts {
+                    review: 10,
+                    crap_estimates: 7,
+                    ..base
+                },
+                None
+            ),
+            "Passed: 0 blocking smells (3 non-blocking review signal(s) + 7 CRAP estimate(s), 0 ignored)."
         );
         assert_eq!(
             verdict_explanation(

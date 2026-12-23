@@ -331,6 +331,10 @@ pub(crate) fn format_span(commits: usize, days: usize) -> String {
     }
 }
 
+/// Beyond this many commits a linear projection says nothing useful, so the
+/// ETA is reported as a bound instead of a falsely precise count.
+const ETA_HORIZON_COMMITS: usize = 1000;
+
 pub(crate) fn format_metric_pace(
     delta: isize,
     current: usize,
@@ -358,7 +362,14 @@ pub(crate) fn format_metric_pace(
     }
     if burned && current > 0 {
         let remaining = current.saturating_mul(commits).div_ceil(abs_delta);
-        let _ = write!(pace, " · ~{remaining} commits to 0 {unit} at this pace");
+        if remaining > ETA_HORIZON_COMMITS {
+            let _ = write!(
+                pace,
+                " · over {ETA_HORIZON_COMMITS} commits to 0 {unit} at this pace"
+            );
+        } else {
+            let _ = write!(pace, " · ~{remaining} commits to 0 {unit} at this pace");
+        }
     }
     pace
 }
@@ -426,6 +437,12 @@ pub(crate) fn trajectory_between(
 }
 
 pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory) -> String {
+    format_terminal_line_labeled(trajectory, "Burn rate")
+}
+
+/// Same as [`format_terminal_line`] with a caller-chosen lead, used when the
+/// trajectory is a projection (a blocked commit that never reaches the ledger).
+pub(crate) fn format_terminal_line_labeled(trajectory: &BurnRateTrajectory, label: &str) -> String {
     let short_commit: String = trajectory.origin_commit.chars().take(7).collect();
     let span = format_span(trajectory.commits_elapsed, trajectory.days_elapsed);
     let blockers = format_transition(
@@ -454,7 +471,7 @@ pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory) -> String {
         format!(" · {pace}")
     };
     format!(
-        "Burn rate (since {} {short_commit}, {span}): Blockers {blockers} · Review {review} · {}{pace_suffix}",
+        "{label} (since {} {short_commit}, {span}): Blockers {blockers} · Review {review} · {}{pace_suffix}",
         trajectory.origin_label, trajectory.trend
     )
 }
@@ -551,6 +568,14 @@ mod tests {
     fn pace_formats_blockers_and_falls_back_to_review_when_blockers_are_steady() {
         assert_eq!(format_metric_pace(-10, 5, "blockers", 0, 7), "");
         assert_eq!(format_metric_pace(0, 5, "blockers", 4, 7), "");
+        assert_eq!(
+            format_metric_pace(-2, 1685, "review", 34, 5),
+            "~0.1 review burned/commit (~2.8/week) · over 1000 commits to 0 review at this pace"
+        );
+        assert_eq!(
+            format_metric_pace(-1, 1000, "review", 1, 0),
+            "~1.0 review burned/commit · ~1000 commits to 0 review at this pace"
+        );
         assert_eq!(
             format_pace_for_deltas(-400, 300, -40, 80, 10, 14),
             "~40.0 blockers burned/commit (~200.0/week) · ~8 commits to 0 blockers at this pace"

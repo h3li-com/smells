@@ -141,6 +141,6 @@ The log has no terminal-size truncation. Agents receive one path, start at the i
 
 Exit codes are `0` for completed checks without unsuppressed required matches, `1` for blocking matches, and `2` for input/configuration/parser/budget/ownership/suppression/collector errors. Errors outrank violations.
 
-Bounded pair collectors report their exact boundary in the error text, for example `rule python.duplicate_functions: maximum_pairs budget exceeded: charged 250001 exact comparisons; policy limit is 250000`. This error is indexed under the affected rule, remains unsuppressible, and leaves its rule coverage incomplete rather than invalidating the measurement state of unrelated rules.
+Bounded pair collectors report their exact boundary in the error text, for example `rule python.duplicate_functions: maximum_pairs budget exceeded: charged 250001 exact comparisons; policy limit is 250000; raise `limits.maximum_pairs` in the policy file or scan a narrower --path`. The suffix names the exact policy key that completes the scan. This error is indexed under the affected rule, remains unsuppressible, and leaves its rule coverage incomplete rather than invalidating the measurement state of unrelated rules.
 
 Excerpts contain the focus line plus one line on either side. Each displayed line is limited to 320 Unicode scalar values and centered to keep the focus column visible. At most five related excerpts are embedded; `omitted_related_excerpts` tells the agent how many additional locations must be opened directly.

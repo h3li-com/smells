@@ -254,25 +254,24 @@ fn resolve_policy(root: &Path, explicit: Option<&Path>) -> Result<ResolvedPolicy
     if let Some(path) = explicit {
         return Ok(ResolvedPolicy::File(path.to_path_buf()));
     }
-    let found: Vec<PathBuf> = STANDARD_POLICY_FILES
-        .iter()
-        .map(|name| root.join(name))
-        .filter(|path| path.is_file())
-        .collect();
-    match <[PathBuf; 1]>::try_from(found) {
-        Ok([single]) => Ok(ResolvedPolicy::File(single)),
-        Err(found) if found.is_empty() => infer_starter_policy(root),
-        Err(found) => {
-            let names = found
-                .iter()
-                .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(format!(
-                "multiple policy files found ({names}); pass --policy FILE"
-            ))
-        }
+    match standard_policy_files(root).as_slice() {
+        [single] => Ok(ResolvedPolicy::File(root.join(single))),
+        [] => infer_starter_policy(root),
+        found => Err(format!(
+            "multiple policy files found ({}); pass --policy FILE",
+            found.join(", ")
+        )),
     }
+}
+
+/// The standard policy file names present in `root`, in discovery order. `init`
+/// and `doctor` share this list so `init` never writes a second policy beside one
+/// that `doctor` already discovers.
+pub(crate) fn standard_policy_files(root: &Path) -> Vec<&'static str> {
+    STANDARD_POLICY_FILES
+        .into_iter()
+        .filter(|name| root.join(name).is_file())
+        .collect()
 }
 
 /// The language (`rust`, `python` or `typescript`) of the policy `diagnose` would use,
