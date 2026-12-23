@@ -1594,6 +1594,15 @@ mod tests {
         assert!(
             hook_burn_rate_line(&trajectory, passed, true).starts_with("Burn rate (since baseline")
         );
+        let errored = VerdictCounts {
+            errors: 1,
+            ..passed
+        };
+        assert!(
+            hook_burn_rate_line(&trajectory, errored, true)
+                .starts_with("Burn rate if this commit landed"),
+            "an erroring hook scan blocks the commit too"
+        );
     }
 
     #[test]

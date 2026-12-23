@@ -4919,6 +4919,34 @@ fn subproject_staged_scan_reads_only_the_policy_folder_like_check_path() {
     assert!(staged_text.contains("| app.py:5:1 "), "{staged_text}");
     assert!(!staged_text.contains("gen.py"), "{staged_text}");
 
+    // Coverage resolves against the policy folder too: an absolute `SF:` path only
+    // maps onto the corpus when the staged scan knows it reads `api/`.
+    let app = fs::canonicalize(workspace.path.join("api/app.py")).unwrap();
+    fs::write(
+        workspace.path.join("api/lcov.info"),
+        format!("SF:{}\nDA:1,1\nDA:2,1\nend_of_record\n", app.display()),
+    )
+    .unwrap();
+    let covered = workspace.command(&[
+        "check",
+        "--staged",
+        "--policy",
+        "api/quality-policy.json",
+        "--coverage",
+        "api/lcov.info",
+    ]);
+    let covered_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&covered.stdout),
+        String::from_utf8_lossy(&covered.stderr)
+    );
+    assert_eq!(covered.status.code(), Some(1), "{covered_text}");
+    assert!(
+        !covered_text.contains("matches no scanned source"),
+        "{covered_text}"
+    );
+    fs::remove_file(workspace.path.join("api/lcov.info")).unwrap();
+
     let regress = commit("regress");
     let regress_text = format!(
         "{}{}",
