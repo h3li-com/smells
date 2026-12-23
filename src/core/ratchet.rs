@@ -19,6 +19,10 @@ pub(crate) struct RatchetSummary {
     pub legacy_within_envelope: usize,
     /// Review findings in the reference snapshot before filtering.
     pub reference_review: usize,
+    /// Review findings in the reference snapshot excluding non-blocking CRAP estimates,
+    /// for apples-to-apples burn-rate ledger tracking with `smells doctor`.
+    #[serde(skip)]
+    pub reference_comparable_review: usize,
     /// Review findings whose rule, path and symbol already matched in the reference.
     pub legacy_review: usize,
     #[serde(skip)]
@@ -332,6 +336,8 @@ pub(crate) fn apply_ratchet(
     }
     let legacy_within_envelope = candidate_blockers.saturating_sub(regressed.len());
     let reference_review = reference_report.map_or(0, |report| report.summary.review_signals);
+    let reference_comparable_review =
+        reference_report.map_or(0, crate::burn_rate::comparable_review_count);
     let legacy_review_keys = legacy_review_keys(reference_report, candidate_report);
     let legacy_review = candidate_report
         .evidence
@@ -355,6 +361,7 @@ pub(crate) fn apply_ratchet(
         regressed_blockers: regressed.len(),
         legacy_within_envelope,
         reference_review,
+        reference_comparable_review,
         legacy_review,
         legacy_review_keys,
         burndown_delta: candidate_blockers.cast_signed() - reference_blockers.cast_signed(),
@@ -452,5 +459,47 @@ mod tests {
         assert!(parameter_weakened("minimum_tokens", 20, 30));
         assert!(!parameter_weakened("minimum_tokens", 20, 15));
         assert!(!parameter_weakened("other", 10, 20));
+    }
+
+    #[test]
+    fn apply_ratchet_sets_summary_and_comparable_reference_review() {
+        let registry = policy::registry("rust-v1").unwrap();
+        let raw = include_str!("../../examples/quality-policy.json");
+        let parsed = policy::parse(raw, &registry).unwrap();
+        let history = crate::core::model::History::default();
+        let mut reference = Report::new(&registry, &parsed, "git_ref", &[], &history);
+        let loc = crate::report::Location {
+            path: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+        };
+        reference.finding(
+            &parsed,
+            "rust.function_crap",
+            "f_crap",
+            &loc,
+            "crap",
+            json!(12),
+            ">",
+            json!(10),
+            true,
+            json!({}),
+        );
+        reference.evidence.findings[0].blocking = false;
+        reference.evidence.findings[0].status = "indicator".into();
+        reference.summary.review_signals = 2;
+        let mut candidate = Report::new(&registry, &parsed, "working_tree", &[], &history);
+        let ctx = RatchetContext {
+            reference_ref: "HEAD",
+            reference_commit: "abc1234",
+            reference_policy_sha256: Some("sha"),
+            candidate_policy_sha256: "sha",
+            reference_policy: Some(&parsed),
+            candidate_policy: &parsed,
+        };
+        apply_ratchet(Some(&reference), &mut candidate, &ctx);
+        let summary = candidate.ratchet.as_ref().unwrap();
+        assert_eq!(summary.reference_review, 2);
+        assert_eq!(summary.reference_comparable_review, 1);
     }
 }

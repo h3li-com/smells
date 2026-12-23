@@ -16,23 +16,32 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
     `Blockers 70 -> 30 (-40, -57%)`, pace/commit, pace/week, and commits to 0) on stdout,
     as a structured `Burn rate | ...` header line in `smells-findings.log` for coding
     agents, and as `burn_rate` in JSON reports.
-  - `smells doctor` detects the Git policy-adoption commit (`--diff-filter=A --reverse`),
-    prints `Maturation since adoption (<short>)` alongside the recent burndown window
+  - `smells doctor` detects the Git policy-adoption commit (`--diff-filter=A --reverse`)
+    only when a policy file is actually committed (never fabricating a fake adoption
+    baseline from a repository's pre-adoption root commit), prints
+    `Maturation since adoption (<short>)` alongside the recent burndown window
     (`maturation`, `blocking_percent_change`, `review_percent_change` in doctor JSON),
-    and backfills `.git/smells/burn-rate.jsonl` on fresh clones.
+    and backfills `.git/smells/burn-rate.jsonl` on fresh clones using consistent
+    comparable review counts (excluding non-blocking CRAP estimates) across both
+    `doctor` and `check`.
   - Extends burn-rate pace and runway to review smells when blockers are already steady
-    at `0`, adds percentage deltas to `Trend:` lines, and avoids saying `hid 0` when no
+    at `0`, adds non-zero percentage deltas to `Trend:` lines (omitting `+0%` and
+    rendering sub-0.1 paces as `<0.1`), and avoids saying `hid 0` when no
     0%-coverage CRAP estimates are hidden.
 - Add offline one-command setup (`smells init [--path DIR] [--rule-pack rust-v1|python-v1|typescript-v1] [--hook] [--force]`):
-  infers the repository language (or uses `--rule-pack`), writes a starter
-  `quality-policy.json` from the embedded templates, adds `smells-findings.log`,
+  reads `rule_pack` from an existing `quality-policy.json` when present (so
+  `smells init --hook` works seamlessly in multi-manifest repos like Rust+Python/npm
+  packages), otherwise infers the repository language (or uses `--rule-pack`), writes
+  a starter `quality-policy.json` from the embedded templates, adds `smells-findings.log`,
   `smells-report.json`, and `lcov.info` to `.gitignore`, and with `--hook`
   installs a `.git/hooks/pre-commit` hook that runs `smells check --staged --base HEAD`
   (passing `--policy <subproject>/quality-policy.json` for monorepo subprojects and
   auto-appending additional subproject gates to an existing smells hook while still
   failing closed if an unrelated hook already exists unless `--force` is given, and
-  falling back to `--staged` on an unborn initial commit). Missing-policy and
-  governance hints now recommend `smells init` instead of `curl`.
+  falling back to `--staged` on an unborn initial commit). Policy version-pin
+  mismatches now report both the pinned and running versions with an upgrade hint
+  (`smells init --force`), and missing-policy and governance hints now recommend
+  `smells init` instead of `curl`.
 - Add per-subcommand `--help` (`smells --help`, `smells init --help`,
   `smells doctor --help`, `smells check --help`, `smells policy show --help`,
   `smells contracts validate --help`, `smells rules --help`) with quick-start

@@ -83,6 +83,12 @@ pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
     })
 }
 
+fn existing_policy_pack(root: &Path) -> Option<(&'static str, &'static str)> {
+    let text = fs::read_to_string(root.join("quality-policy.json")).ok()?;
+    let registry = crate::policy::registry_for_policy(&text).ok()?;
+    doctor::starter_policy_by_pack(&registry.rule_pack)
+}
+
 fn resolve_starter(
     root: &Path,
     explicit_pack: Option<&str>,
@@ -91,6 +97,9 @@ fn resolve_starter(
         return doctor::starter_policy_by_pack(pack).ok_or_else(|| {
             format!("unknown rule pack `{pack}`; choose rust-v1, python-v1, or typescript-v1")
         });
+    }
+    if let Some(starter) = existing_policy_pack(root) {
+        return Ok(starter);
     }
     doctor::infer_starter_pack(root).map_err(|_| ambiguous_pack_error(root))
 }
@@ -804,6 +813,31 @@ mod tests {
             err.contains("smells check --staged --policy api/quality-policy.json --base HEAD"),
             "{err}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_reads_existing_policy_pack_in_multi_manifest_repo() {
+        let dir = temp_dir("multi-manifest-existing-policy");
+        init_git(&dir);
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"pkg\"\n").unwrap();
+        fs::write(dir.join("pyproject.toml"), "[project]\nname = \"pkg\"\n").unwrap();
+        fs::write(dir.join("package.json"), "{}").unwrap();
+        fs::write(
+            dir.join("quality-policy.json"),
+            include_str!("../examples/quality-policy.json"),
+        )
+        .unwrap();
+
+        let outcome = apply(&hook_opts(&dir, None, false)).unwrap();
+        assert_eq!(outcome.rule_pack, "rust-v1");
+        assert_eq!(outcome.policy_action, PolicyAction::Kept);
+        assert_eq!(outcome.hook.as_ref().unwrap().action, HookAction::Created);
+
+        // Corrupt existing policy falls back to normal ambiguity error instead of panicking.
+        fs::write(dir.join("quality-policy.json"), "not json").unwrap();
+        assert!(apply(&hook_opts(&dir, None, false)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

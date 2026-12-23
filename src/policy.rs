@@ -479,8 +479,12 @@ fn validate_policy_header(policy: &Policy, registry: &Registry) -> Result<(), St
     if policy.schema_version != 2 || policy.rule_pack != registry.rule_pack {
         return Err("policy schema/rule-pack version mismatch".into());
     }
-    if policy.scanner_version != env!("CARGO_PKG_VERSION") {
-        return Err("scanner version does not match policy pin".into());
+    let current = env!("CARGO_PKG_VERSION");
+    if policy.scanner_version != current {
+        return Err(format!(
+            "scanner version does not match policy pin (policy pins {}, running {current}); update scanner_version in the policy or rerun `smells init --force`",
+            policy.scanner_version
+        ));
     }
     Ok(())
 }
@@ -1142,7 +1146,15 @@ mod tests {
         };
         assert!(invalid("/schema_version", json!(3)));
         assert!(invalid("/rule_pack", json!("python-v1")));
-        assert!(invalid("/scanner_version", json!("0.0.0")));
+        let mut stale = rust_policy_value();
+        *stale.pointer_mut("/scanner_version").unwrap() = json!("0.0.0");
+        let stale_err = policy_result(&stale).unwrap_err();
+        assert!(
+            stale_err.contains("policy pins 0.0.0")
+                && stale_err.contains(env!("CARGO_PKG_VERSION"))
+                && stale_err.contains("smells init --force"),
+            "{stale_err}"
+        );
         assert!(invalid("/scope", json!("authored_source")));
         assert!(invalid("/limits/maximum_files", json!(0)));
         assert!(invalid("/limits/maximum_pairs", json!(0)));

@@ -614,6 +614,7 @@ mod tests {
             regressed_blockers: 0,
             legacy_within_envelope: 3,
             reference_review: 4,
+            reference_comparable_review: 4,
             legacy_review: 4,
             legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -2,

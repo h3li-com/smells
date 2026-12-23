@@ -400,25 +400,6 @@ fn git_first_policy_commit(root: &Path, policy_path: &Path) -> Option<String> {
         .map(|line| line.trim().to_owned())
 }
 
-fn git_root_commit(root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args([
-            "-C",
-            &root.to_string_lossy(),
-            "rev-list",
-            "--max-parents=0",
-            "--first-parent",
-            "HEAD",
-        ])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .map(|line| line.trim().to_owned())
-}
-
 fn detect_adoption_commit(
     root: &Path,
     policy_source: &ResolvedPolicy,
@@ -429,13 +410,11 @@ fn detect_adoption_commit(
     {
         return Some(commit);
     }
-    if let Some(ledger) = crate::burn_rate::ledger_path(root) {
-        let entries = crate::burn_rate::load_ledger(&ledger);
-        if let Some(first) = crate::burn_rate::origin_for_pack(&entries, rule_pack) {
-            return Some(first.commit.clone());
-        }
-    }
-    git_root_commit(root)
+    let ledger = crate::burn_rate::ledger_path(root)?;
+    let entries = crate::burn_rate::load_ledger(&ledger);
+    crate::burn_rate::origin_for_pack(&entries, rule_pack)
+        .filter(|entry| entry.is_adoption)
+        .map(|entry| entry.commit.clone())
 }
 
 pub(crate) fn git_commit_timestamp(root: &Path, rev: &str) -> Option<u64> {
@@ -933,7 +912,7 @@ fn diagnose_inputs(
         seed_burn_rate_ledger(
             root,
             rule_pack,
-            &diagnostics,
+            &comparable,
             burndown.as_ref(),
             maturation.as_ref(),
             adoption_commit.as_deref(),
@@ -3771,16 +3750,19 @@ mod tests {
             git_first_policy_commit(&dir, &dir.join("quality-policy.json")).as_deref(),
             Some(sha1.as_str())
         );
-        assert_eq!(git_root_commit(&dir).as_deref(), Some(sha1.as_str()));
         assert_eq!(
             detect_adoption_commit(&dir, &policy_file, "rust-v1").as_deref(),
             Some(sha1.as_str())
         );
+        // Without a committed policy or an adoption snapshot in the ledger, built-in starter
+        // runs never fabricate a fake adoption baseline from the repo's ancient root commit.
+        assert_eq!(detect_adoption_commit(&dir, &built_in, "rust-v1"), None);
+        assert!(diagnose(&dir, None, None, None).maturation.is_none());
+        // Once an adoption snapshot is in the ledger, built-in fallback honors it.
         assert_eq!(
             detect_adoption_commit(&dir, &built_in, "rust-v1").as_deref(),
             Some(sha1.as_str())
         );
-        assert!(diagnose(&dir, None, None, None).maturation.is_none());
 
         fs::write(dir.join("src/lib.rs"), long_fn).unwrap();
         git(&["add", "-A"]);
