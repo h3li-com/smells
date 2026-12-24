@@ -45,15 +45,63 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn text(bytes: Vec<u8>, label: &str) -> Result<String, String> {
-    String::from_utf8(bytes).map_err(|_| format!("non-UTF-8 input: {label}"))
+    String::from_utf8(bytes).map_err(|_| format!("{NON_UTF8_INPUT}{label}"))
+}
+
+const NON_UTF8_INPUT: &str = "non-UTF-8 input: ";
+
+const WORKING_CORPUS: &str = "source corpus";
+
+/// Why a working-tree capture failed. `init` acts on the first two kinds; every
+/// kind still fails the scan closed with the same message.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CaptureError {
+    /// A scanned source file is not UTF-8 text; holds its repository-relative path.
+    NonUtf8Source(String),
+    /// The folder holds no source file of the policy's language yet.
+    NoSourceFiles {
+        language: String,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonUtf8Source(path) => write!(
+                formatter,
+                "{NON_UTF8_INPUT}{path}; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file"
+            ),
+            Self::NoSourceFiles { language } => {
+                write!(formatter, "{WORKING_CORPUS} contains no {language} files")
+            }
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for CaptureError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for CaptureError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_string())
+    }
+}
+
+impl From<CaptureError> for String {
+    fn from(error: CaptureError) -> Self {
+        error.to_string()
+    }
 }
 
 /// Decodes a scanned source file. The scan still fails closed on bytes it cannot
 /// read, but the error names the policy key that keeps fixtures out of the scan.
-fn source_text(bytes: Vec<u8>, name: &str) -> Result<String, String> {
-    text(bytes, name).map_err(|error| {
-        format!("{error}; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file")
-    })
+fn source_text(bytes: Vec<u8>, name: &str) -> Result<String, CaptureError> {
+    String::from_utf8(bytes).map_err(|_| CaptureError::NonUtf8Source(name.to_string()))
 }
 
 fn excluded(path: &Path, policy: &Policy) -> bool {
@@ -219,7 +267,7 @@ fn walk(
     policy: &Policy,
     registry: &Registry,
     corpus: &mut CapturedCorpus,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let mut entries = fs::read_dir(dir)
         .map_err(|e| format!("cannot enumerate source directory: {e}"))?
         .collect::<Result<Vec<_>, _>>()
@@ -260,7 +308,7 @@ fn capture_working_file(
     policy: &Policy,
     corpus: &mut CapturedCorpus,
     is_manifest: bool,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let name = relative
         .to_str()
         .ok_or("source path is not UTF-8")?
@@ -287,7 +335,7 @@ fn walk_entry(
     policy: &Policy,
     registry: &Registry,
     corpus: &mut CapturedCorpus,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let path = entry.path();
     let relative = path
         .strip_prefix(root)
@@ -299,7 +347,9 @@ fn walk_entry(
         .file_type()
         .map_err(|e| format!("cannot inspect source entry: {e}"))?;
     if kind.is_symlink() {
-        return capture_working_link(root, &path, relative, registry, corpus);
+        return Ok(capture_working_link(
+            root, &path, relative, registry, corpus,
+        )?);
     }
     if kind.is_dir() {
         return walk(root, &path, policy, registry, corpus);
@@ -793,26 +843,35 @@ pub(crate) fn working_tree(
         fs::read(policy_path).map_err(|e| format!("cannot read policy: {e}"))?,
         "policy",
     )?;
-    working_tree_with_policy_text(root, &policy_text, selection)
+    Ok(working_tree_with_policy_text(
+        root,
+        &policy_text,
+        selection,
+    )?)
 }
 
 pub(crate) fn working_tree_with_policy_text(
     root: &Path,
     policy_text: &str,
     selection: &SelectionOptions,
-) -> Result<CapturedInput, String> {
+) -> Result<CapturedInput, CaptureError> {
     let root = working_root(root)?;
     let registry = crate::policy::registry_for_policy(policy_text)?;
     let policy = crate::policy::parse_with_selection(policy_text, &registry, selection)?;
     let snapshot = working_snapshot(&root, &policy, &registry)?;
-    captured_input(
+    if snapshot.files.is_empty() {
+        return Err(CaptureError::NoSourceFiles {
+            language: registry.language,
+        });
+    }
+    Ok(captured_input(
         snapshot,
         policy_text,
         policy,
         registry,
         "working_tree",
-        "source corpus",
-    )
+        WORKING_CORPUS,
+    )?)
 }
 
 fn working_root(root: &Path) -> Result<PathBuf, String> {
@@ -828,7 +887,7 @@ fn working_snapshot(
     root: &Path,
     policy: &Policy,
     registry: &Registry,
-) -> Result<CapturedSnapshot, String> {
+) -> Result<CapturedSnapshot, CaptureError> {
     let mut corpus = CapturedCorpus::default();
     walk(root, root, policy, registry, &mut corpus)?;
     let CapturedCorpus {
@@ -969,7 +1028,7 @@ fn capture_staged_blob(
     }
     // Two paths can share one blob, so each reader takes its own copy.
     let bytes = blobs.get(oid).cloned().ok_or(CAT_FILE_FAILED)?;
-    source_text(bytes, name)
+    Ok(source_text(bytes, name)?)
 }
 
 /// What `staged_corpus` does with one index entry.
@@ -1764,15 +1823,44 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_source_error_names_the_file_and_the_exclusion_key() {
+    fn capture_errors_are_typed_and_keep_their_messages() {
         let error = source_text(vec![0xff, 0xfe], "tests/snapshots/sample.rs").unwrap_err();
         assert_eq!(
             error,
+            CaptureError::NonUtf8Source("tests/snapshots/sample.rs".into())
+        );
+        assert_eq!(
+            String::from(error),
             "non-UTF-8 input: tests/snapshots/sample.rs; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file"
+        );
+        assert_eq!(
+            CaptureError::NoSourceFiles {
+                language: "python".into()
+            }
+            .to_string(),
+            "source corpus contains no python files"
+        );
+        assert_eq!(
+            CaptureError::from("--path must be a source directory"),
+            CaptureError::Other("--path must be a source directory".into())
         );
         assert_eq!(
             source_text(b"fn ok() {}".to_vec(), "ok.rs").unwrap(),
             "fn ok() {}"
+        );
+        let empty = std::env::temp_dir().join(format!("smells-empty-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        let starter = include_str!("../examples/quality-policy.json");
+        let Err(error) =
+            working_tree_with_policy_text(&empty, starter, &SelectionOptions::default())
+        else {
+            panic!("an empty folder has no source to capture");
+        };
+        assert_eq!(
+            error,
+            CaptureError::NoSourceFiles {
+                language: "rust".into()
+            }
         );
     }
 

@@ -896,6 +896,7 @@ fn diagnose_inputs(
         ResolvedPolicy::File(path) => input::working_tree(root, path, &SelectionOptions::default()),
         ResolvedPolicy::BuiltIn { text, .. } => {
             input::working_tree_with_policy_text(root, text, &SelectionOptions::default())
+                .map_err(String::from)
         }
     };
     let mut captured = match captured {
