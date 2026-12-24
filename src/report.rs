@@ -17,6 +17,7 @@ mod errors;
 mod guidance;
 #[path = "report/model.rs"]
 mod model;
+mod relocate;
 #[path = "report/table.rs"]
 mod table;
 
@@ -31,6 +32,7 @@ pub(crate) use model::{
     SourceExcerpt, Suppression,
 };
 use model::{ImplementationSummary, SmellStateInputs, smell_state, source_excerpt};
+pub(crate) use relocate::relocate_for_display;
 
 const IMPLEMENTATION_INPUTS: &[&[u8]] = &[
     include_bytes!("../Cargo.lock"),

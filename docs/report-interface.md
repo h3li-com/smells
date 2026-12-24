@@ -127,6 +127,8 @@ Suppression form: smells: ignore[typescript.function_arguments] -- <non-empty re
 Agent requirement: inspect the complete finding, reference, source, callers, and tests before proposing remediation or adding a suppression; never suppress merely to pass the hook.
 ```
 
+Paths in the hook summary and the Finding Log start at the repository root. For a scoped staged scan (`check --staged --policy backend/quality-policy.json`, as a subproject hook runs), the summary and log name `backend/src/api.ts:18:3` and the symbol `backend/src/api.ts::publish`, and the ratchet still recognizes each legacy finding under those paths. The JSON Evidence Report, and `--format table` without `--log`, keep paths relative to the policy's `scope` (`src/api.ts:18:3`), as in the example above.
+
 The log has no terminal-size truncation. Agents receive one path, start at the index, then use ordinary line tools such as `sed` or `rg` to open every referenced detail. The normalized JSON Evidence Report remains the machine interface. Both artifacts come from the same in-memory report and cannot disagree because of a second scan.
 
 ## Hook decision order

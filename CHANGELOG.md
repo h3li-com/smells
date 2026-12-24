@@ -20,6 +20,12 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   - When a rule cannot run, such as the history rules in a repository without Git
     history, `init` prints `! scan` and names each rule with the reason instead of
     `✓ ... scan cleanly`; `smells check` reports those rules as incomplete.
+- Scoped staged scans (`check --staged --policy backend/quality-policy.json`, the
+  subproject hook) print paths relative to the repository root
+  (`backend/alembic/env.py:141:1`) and symbols (`backend/alembic/env.py::run`) in
+  the hook summary and the Finding Log, and a legacy finding still counts as legacy
+  there. The JSON report and `--format table` keep paths relative to the policy's
+  `scope`.
 - Faster scans on large Rust repositories. Migration inference checks for Refinery
   and SeaORM markers before it lexes a crate and compiles its regexes once, so a cold
   nushell scan drops from about 102 s to 24 s with identical findings. Staged and

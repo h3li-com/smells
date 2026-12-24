@@ -1001,23 +1001,42 @@ fn show_policy(options: &ShowOptions) -> Result<u8, String> {
     Ok(0)
 }
 
-fn emit_report(report: &report::Report, options: &CheckOptions) -> Result<usize, String> {
+fn emit_report(report: &mut report::Report, options: &CheckOptions) -> Result<usize, String> {
     let saved_json_bytes = options
         .report_path
         .as_deref()
         .map(|path| write_json_report(report, path))
         .transpose()?;
-    if let Some(path) = options.log_path.as_deref() {
-        write_finding_log(report, path)?;
-    }
-    let stdout_json_bytes = match options.log_path.as_deref() {
-        Some(log_path) if options.format.as_deref() != Some("json") => {
-            print_hook_summary(report, log_path, options.report_path.as_deref());
-            0
-        }
-        _ => print_report(report, options.format.as_deref())?,
+    // JSON keeps paths relative to the scanned folder, as its `scope` states.
+    let json_stdout = options.format.as_deref() == Some("json");
+    let mut stdout_bytes = if json_stdout {
+        print_report(report, options.format.as_deref())?
+    } else {
+        0
     };
-    Ok(saved_json_bytes.unwrap_or(stdout_json_bytes))
+    let Some(log_path) = options.log_path.as_deref() else {
+        if !json_stdout {
+            stdout_bytes = print_report(report, options.format.as_deref())?;
+        }
+        return Ok(saved_json_bytes.unwrap_or(stdout_bytes));
+    };
+    // People and agents read the hook summary and the log from the repository root.
+    if options.source.is_none() {
+        report::relocate_for_display(report, &staged_display_prefix(&options.policy_path));
+    }
+    write_finding_log(report, log_path)?;
+    if !json_stdout {
+        print_hook_summary(report, log_path, options.report_path.as_deref());
+    }
+    Ok(saved_json_bytes.unwrap_or(stdout_bytes))
+}
+
+/// `api/` for a staged scan of `api/quality-policy.json`; empty at the root.
+fn staged_display_prefix(policy_path: &Path) -> String {
+    match policy_path.parent().and_then(Path::to_str) {
+        Some("") | None => String::new(),
+        Some(scope) => format!("{}/", scope.trim_end_matches('/')),
+    }
 }
 
 fn should_track_burn_rate(error_count: usize, has_evidence: bool, default_selection: bool) -> bool {
@@ -1066,7 +1085,7 @@ fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
     };
     let mut report = scanner.check(&request)?;
     attach_burn_rate(options, &mut report);
-    metrics::write(emit_report(&report, options)?)?;
+    metrics::write(emit_report(&mut report, options)?)?;
     Ok(report.exit())
 }
 
@@ -1461,6 +1480,19 @@ mod tests {
 
         assert_eq!(writer.bytes, 6);
         assert_eq!(writer.flush().unwrap_err().to_string(), "flush failed");
+    }
+
+    #[test]
+    fn staged_display_prefix_names_the_policy_folder_from_the_repository_root() {
+        assert_eq!(staged_display_prefix(Path::new("quality-policy.json")), "");
+        assert_eq!(
+            staged_display_prefix(Path::new("api/quality-policy.json")),
+            "api/"
+        );
+        assert_eq!(
+            staged_display_prefix(Path::new("apps/web/quality-policy.json")),
+            "apps/web/"
+        );
     }
 
     #[test]
