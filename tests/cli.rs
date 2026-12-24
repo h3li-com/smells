@@ -5059,6 +5059,24 @@ fn policy_upgrade_reports_writes_and_then_finds_nothing_to_change() {
     let shown = String::from_utf8_lossy(&again.stdout);
     assert_eq!(again.status.code(), Some(0), "{shown}");
     assert!(shown.contains("already matches"), "{shown}");
+    assert!(!shown.contains("Note:"), "{shown}");
+
+    // A current policy still hears which rules it keeps weaker than the starter.
+    workspace.modify("/rules/rust.function_lines/mode", json!("report"));
+    let kept = fs::read_to_string(workspace.path.join("quality-policy.json")).unwrap();
+    let noted = workspace.command(&["policy", "upgrade"]);
+    let shown = String::from_utf8_lossy(&noted.stdout);
+    assert_eq!(noted.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("already matches"), "{shown}");
+    assert!(
+        shown.contains("your policy keeps the mode you chose: rust.function_lines (report)."),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path.join("quality-policy.json")).unwrap(),
+        kept,
+        "the note never changes a mode"
+    );
 }
 
 #[test]

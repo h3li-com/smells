@@ -31,6 +31,10 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   commit's verdict. When the codebase changed size, doctor's trend line adds file
   counts and blocker density (`files 300 -> 1400, blockers per 100 files 3.0 -> 3.1`),
   and `doctor --format json` adds `base_files` and `current_files` to each burndown.
+- `smells policy upgrade` lists the rules it keeps at a weaker mode than the current
+  starter policy (for example `rust.duplicate_functions (report)` on a v0.6.0 policy).
+  It prints the note even when the policy already matches the current contracts.
+  This is informational only: the upgrade still never changes a mode.
 - Faster scans on large Rust repositories. Migration inference checks for Refinery
   and SeaORM markers before it lexes a crate and compiles its regexes once, so a cold
   nushell scan drops from about 102 s to 24 s with identical findings. Staged and
