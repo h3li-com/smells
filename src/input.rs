@@ -1768,6 +1768,58 @@ mod tests {
     }
 
     #[test]
+    fn source_window_stops_git_once_full_and_rejects_a_failed_log() {
+        use std::io::Write as _;
+        let repository = TempRepository::new();
+        // Far more history than the window, so Git still has output (well past a
+        // pipe buffer) when the window fills and the reader stops.
+        let mut stream = String::new();
+        for index in 0..(HISTORY_WINDOW * 6) {
+            let _ = write!(
+                stream,
+                "commit refs/heads/main\ncommitter t <t@t> {index} +0000\ndata 1\nc\n\
+                 M 100644 inline src/a_source_file_with_a_long_name.rs\ndata {}\n{index:08}\n\n",
+                9
+            );
+        }
+        let mut import = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(&repository.0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        import
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(import.wait().unwrap().success());
+        let files = BTreeMap::from([(
+            "src/a_source_file_with_a_long_name.rs".to_string(),
+            String::new(),
+        )]);
+        let log = |revision: &'static str| {
+            vec![
+                "log",
+                "--format=%x1e%H %P%x1f%s",
+                "--name-only",
+                "--no-renames",
+                revision,
+                "--",
+                ".",
+            ]
+        };
+        let window = source_window(&repository.0, &log("main"), &files)
+            .expect("a full window is kept even though Git is stopped early");
+        assert!(!window.exhausted);
+        let history = parse_history_log(&window.log, &files, false, window.exhausted);
+        assert_eq!(history.commits.len(), HISTORY_WINDOW);
+        // Git fails with no output: the window is exhausted but the log is not trusted.
+        assert!(source_window(&repository.0, &log("no-such-revision"), &files).is_none());
+    }
+
+    #[test]
     fn history_drops_commits_that_only_edit_suppressions() {
         let repository = TempRepository::new();
         let root = repository.0.as_path();

@@ -1029,6 +1029,27 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_join_counts_every_remaining_candidate_exactly() {
+        let shared = (0..24)
+            .map(|index| format!("token-{index}"))
+            .collect::<Vec<_>>();
+        // Four identical lists need 0 + 1 + 2 + 3 = 6 comparisons. A limit of 1
+        // overflows on the third list's first candidate, so the rest of that
+        // list and all of the fourth are counted without being verified.
+        let lists = vec![shared; 4];
+        match exact_jaccard_pairs(&lists, 4, 10_000, 1, |_, _| false) {
+            Err(error) => assert!(error.contains("needs 6 exact comparisons"), "{error}"),
+            Ok(_) => panic!("pair budget should fail closed"),
+        }
+        assert_eq!(
+            exact_jaccard_pairs(&lists, 4, 10_000, 6, |_, _| false)
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+
+    #[test]
     fn exact_join_matches_brute_force_on_the_scanner_source_corpus() {
         let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut paths = std::fs::read_dir(source_root)
