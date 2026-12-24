@@ -23,6 +23,10 @@ pub(crate) struct BurnRateSnapshot {
     pub commit_timestamp: u64,
     #[serde(default)]
     pub rule_pack: String,
+    /// Scanned folder relative to the Git work-tree root (`""` for the root), so
+    /// two subprojects that share a rule pack keep separate trajectories.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
     pub score: u8,
     pub scanned_files: usize,
     pub blocking: usize,
@@ -82,20 +86,46 @@ pub(crate) fn load_ledger(path: &Path) -> Vec<BurnRateSnapshot> {
         .collect()
 }
 
-fn matches_pack(entry: &BurnRateSnapshot, rule_pack: &str) -> bool {
-    entry.rule_pack == rule_pack || entry.rule_pack.is_empty()
+/// Returns the scanned folder relative to the Git work-tree root, without a
+/// trailing slash (`""` for the root or outside Git).
+pub(crate) fn ledger_scope(root: &Path) -> String {
+    Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "rev-parse", "--show-prefix"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .trim_end_matches('/')
+                .to_owned()
+        })
+        .unwrap_or_default()
 }
 
-/// Returns the policy-adoption snapshot for `rule_pack` when present, or else
-/// the earliest recorded baseline matching `rule_pack` (or a legacy entry).
+/// Entries belong to one trajectory per `(rule_pack, scope)`. Legacy lines that
+/// predate `rule_pack` belong only to the repository-root trajectory, so they
+/// never leak into a subproject's baseline.
+fn matches_key(entry: &BurnRateSnapshot, rule_pack: &str, scope: &str) -> bool {
+    entry.scope == scope && (entry.rule_pack == rule_pack || entry.rule_pack.is_empty())
+}
+
+/// Returns the policy-adoption snapshot for `(rule_pack, scope)` when present,
+/// or else the earliest recorded baseline for that key (or a legacy entry).
 pub(crate) fn origin_for_pack<'a>(
     entries: &'a [BurnRateSnapshot],
     rule_pack: &str,
+    scope: &str,
 ) -> Option<&'a BurnRateSnapshot> {
     entries
         .iter()
-        .find(|entry| matches_pack(entry, rule_pack) && entry.is_adoption)
-        .or_else(|| entries.iter().find(|entry| matches_pack(entry, rule_pack)))
+        .find(|entry| matches_key(entry, rule_pack, scope) && entry.is_adoption)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| matches_key(entry, rule_pack, scope))
+        })
 }
 
 /// Counts review signals excluding non-blocking `*.function_crap` estimates so
@@ -118,7 +148,7 @@ pub(crate) fn comparable_review_count(report: &crate::report::Report) -> usize {
         .saturating_sub(non_blocking_crap)
 }
 
-/// Inserts or updates a `(commit, rule_pack)` snapshot, keeping entries ordered
+/// Inserts or updates a `(commit, rule_pack, scope)` snapshot, keeping entries ordered
 /// by commit timestamp so `origin_for_pack` always returns the earliest baseline
 /// for that rule pack.
 pub(crate) fn upsert_snapshot(
@@ -126,10 +156,9 @@ pub(crate) fn upsert_snapshot(
     snapshot: BurnRateSnapshot,
     overwrite_existing: bool,
 ) {
-    if let Some(existing) = entries
-        .iter_mut()
-        .find(|entry| entry.commit == snapshot.commit && matches_pack(entry, &snapshot.rule_pack))
-    {
+    if let Some(existing) = entries.iter_mut().find(|entry| {
+        entry.commit == snapshot.commit && matches_key(entry, &snapshot.rule_pack, &snapshot.scope)
+    }) {
         if overwrite_existing {
             *existing = snapshot;
         }
@@ -196,6 +225,7 @@ fn track_ratchet_check(
     let mut entries = load_ledger(&path);
     let files = report.scanned_files.len();
     let rule_pack = crate::report::rule_pack(report);
+    let scope = ledger_scope(root);
     let candidate_review = comparable_review_count(report);
     if !ratchet.reference_commit.is_empty() {
         let ref_snapshot = BurnRateSnapshot {
@@ -203,6 +233,7 @@ fn track_ratchet_check(
             commit_timestamp: crate::doctor::git_commit_timestamp(root, &ratchet.reference_commit)
                 .unwrap_or(0),
             rule_pack: rule_pack.to_owned(),
+            scope: scope.clone(),
             score: crate::doctor::health_score(
                 files,
                 ratchet.reference_blockers,
@@ -217,7 +248,7 @@ fn track_ratchet_check(
         upsert_snapshot(&mut entries, ref_snapshot, false);
         let _ = save_ledger(&path, &entries);
     }
-    let origin = origin_for_pack(&entries, rule_pack)?;
+    let origin = origin_for_pack(&entries, rule_pack, &scope)?;
     let current = BurnRateSnapshot {
         commit: if staged {
             "staged".into()
@@ -226,6 +257,7 @@ fn track_ratchet_check(
         },
         commit_timestamp: crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0),
         rule_pack: rule_pack.to_owned(),
+        scope,
         score: crate::doctor::health_score(files, ratchet.candidate_blockers, candidate_review),
         scanned_files: files,
         blocking: ratchet.candidate_blockers,
@@ -252,11 +284,13 @@ fn track_working_tree_check(
     let head_ts = crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0);
     let files = report.scanned_files.len();
     let rule_pack = crate::report::rule_pack(report);
+    let scope = ledger_scope(root);
     let review = comparable_review_count(report);
     let current = BurnRateSnapshot {
         commit: head.clone(),
         commit_timestamp: head_ts,
         rule_pack: rule_pack.to_owned(),
+        scope: scope.clone(),
         score: crate::doctor::health_score(files, report.summary.blocking_findings, review),
         scanned_files: files,
         blocking: report.summary.blocking_findings,
@@ -270,7 +304,7 @@ fn track_working_tree_check(
         upsert_snapshot(&mut entries, current.clone(), true);
         let _ = save_ledger(&path, &entries);
     }
-    let origin = origin_for_pack(&entries, rule_pack)?;
+    let origin = origin_for_pack(&entries, rule_pack, &scope)?;
     let changed = origin.commit != head
         || origin.blocking != current.blocking
         || origin.review != current.review;
@@ -527,6 +561,7 @@ mod tests {
             commit: commit.into(),
             commit_timestamp: ts,
             rule_pack: "rust-v1".into(),
+            scope: String::new(),
             score: crate::doctor::health_score(50, blocking, review),
             scanned_files: 50,
             blocking,
@@ -802,21 +837,31 @@ mod tests {
         upsert_snapshot(&mut entries, rust, true);
         upsert_snapshot(&mut entries, ts, true);
         assert_eq!(entries.len(), 2);
-        assert_eq!(origin_for_pack(&entries, "rust-v1").unwrap().blocking, 50);
         assert_eq!(
-            origin_for_pack(&entries, "typescript-v1").unwrap().blocking,
+            origin_for_pack(&entries, "rust-v1", "").unwrap().blocking,
+            50
+        );
+        assert_eq!(
+            origin_for_pack(&entries, "typescript-v1", "")
+                .unwrap()
+                .blocking,
             10
         );
-        assert_eq!(origin_for_pack(&entries, "python-v1"), None);
+        assert_eq!(origin_for_pack(&entries, "python-v1", ""), None);
 
         // Updating one pack on the same commit leaves the other pack untouched.
         let mut ts_updated = snapshot("aaa", 100, 8, 1);
         ts_updated.rule_pack = "typescript-v1".into();
         upsert_snapshot(&mut entries, ts_updated, true);
         assert_eq!(entries.len(), 2);
-        assert_eq!(origin_for_pack(&entries, "rust-v1").unwrap().blocking, 50);
         assert_eq!(
-            origin_for_pack(&entries, "typescript-v1").unwrap().blocking,
+            origin_for_pack(&entries, "rust-v1", "").unwrap().blocking,
+            50
+        );
+        assert_eq!(
+            origin_for_pack(&entries, "typescript-v1", "")
+                .unwrap()
+                .blocking,
             8
         );
 
@@ -828,7 +873,9 @@ mod tests {
         assert!(legacy.rule_pack.is_empty());
         let mut legacy_entries = vec![legacy];
         assert_eq!(
-            origin_for_pack(&legacy_entries, "rust-v1").unwrap().commit,
+            origin_for_pack(&legacy_entries, "rust-v1", "")
+                .unwrap()
+                .commit,
             "legacy1"
         );
         let upgraded = snapshot("legacy1", 50, 3, 1);
@@ -842,9 +889,64 @@ mod tests {
         adopt.is_adoption = true;
         upsert_snapshot(&mut adopted_entries, adopt, true);
         assert_eq!(
-            origin_for_pack(&adopted_entries, "rust-v1").unwrap().commit,
+            origin_for_pack(&adopted_entries, "rust-v1", "")
+                .unwrap()
+                .commit,
             "adopt_commit"
         );
+    }
+
+    #[test]
+    fn ledger_isolates_subprojects_that_share_a_rule_pack() {
+        let mut entries = Vec::new();
+        let mut alpha = snapshot("aaa", 100, 40, 4);
+        alpha.scope = "apps/alpha".into();
+        let mut beta = snapshot("aaa", 100, 7, 1);
+        beta.scope = "apps/beta".into();
+        upsert_snapshot(&mut entries, alpha, true);
+        upsert_snapshot(&mut entries, beta, true);
+        assert_eq!(entries.len(), 2, "same commit and pack, different folders");
+        let origin = |scope| origin_for_pack(&entries, "rust-v1", scope).map(|e| e.blocking);
+        assert_eq!(origin("apps/alpha"), Some(40));
+        assert_eq!(origin("apps/beta"), Some(7));
+        assert_eq!(origin(""), None);
+
+        // A legacy line (no pack, no scope) belongs to the root trajectory only.
+        let legacy: BurnRateSnapshot = serde_json::from_str(
+            r#"{"commit":"old","commit_timestamp":50,"score":90,"scanned_files":10,"blocking":3,"review":1,"ignored":0}"#,
+        )
+        .unwrap();
+        entries.insert(0, legacy);
+        assert_eq!(
+            origin_for_pack(&entries, "rust-v1", "").map(|e| e.commit.as_str()),
+            Some("old")
+        );
+        assert_eq!(
+            origin_for_pack(&entries, "rust-v1", "apps/alpha").map(|e| e.blocking),
+            Some(40)
+        );
+
+        // Root entries omit `scope`, so ledgers written before it stay byte-identical.
+        let line = serde_json::to_string(&snapshot("ccc", 1, 0, 0)).unwrap();
+        assert!(!line.contains("scope"), "{line}");
+    }
+
+    #[test]
+    fn ledger_scope_is_the_folder_relative_to_the_work_tree() {
+        let dir = std::env::temp_dir().join(format!("smells-ledger-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("apps/alpha")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(ledger_scope(&dir), "");
+        assert_eq!(ledger_scope(&dir.join("apps/alpha")), "apps/alpha");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

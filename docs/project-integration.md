@@ -10,7 +10,7 @@ Rust implements `authored_all_cfg`, including tests and inactive branches. Pytho
 
 Repository implementations are discovered from the nearest ancestor `Cargo.toml`, `pyproject.toml`, or `package.json` under the captured scan root. The fixed manifest name supplies the deterministic implementation/runtime type; manifests are never executed. Nested manifests override parent ownership, manifests at one path form one implementation, and sources without a manifest are reported as `__unowned__`. Run `--path` from the monorepo root when repository-relative implementation grouping is required; choosing a nested source directory intentionally limits discovery to manifests inside that captured root.
 
-`maximum_pairs` is a deterministic resource ceiling, not the theoretical number of all callable pairs. Rust, Python, and TypeScript first apply exact multiset-Jaccard minimum-token, size, prefix, and positional filters, then charge one unit for each remaining unique pair whose full similarity is evaluated. Large full-codebase policies can use a larger explicit budget than staged/pre-commit policies; exhaustion identifies the affected rule plus the charged and configured counts, and always returns exit 2 rather than a truncated success.
+`maximum_pairs` is a deterministic resource ceiling, not the theoretical number of all callable pairs. Rust, Python, and TypeScript first apply exact multiset-Jaccard minimum-token, size, prefix, and positional filters, then charge one unit for each remaining unique pair whose full similarity is evaluated. Large full-codebase policies can use a larger explicit budget than staged/pre-commit policies; exhaustion identifies the affected rule, the exact number of comparisons the scan needs, and the configured limit, and always returns exit 2 rather than a truncated success. Set `maximum_pairs` to the reported need to complete the scan; another rule may report its own need on the next run.
 
 ## Tests and migrations (`source_roles`)
 
@@ -77,7 +77,7 @@ set before a scan.
 `smells doctor` audits an integration and codebase health with zero required flags. When `--policy` is omitted, it auto-discovers a single standard policy file under `--path` (default `.`), or falls back with a warning to the built-in Rust, Python, or TypeScript starter policy when a single language manifest (`Cargo.toml`, `pyproject.toml`, or `package.json`) is present; ambiguous layouts fail closed. When `--base` is omitted, it automatically compares against `origin/main` or `origin/master` when present. It reports one row per setup check, each `ok`, `warn`, or `error`:
 
 - `policy`: the policy parses, matches its rule pack, and pins the running scanner version.
-- `git_history`: Git history is available and no shallow-clone boundary truncates the 200-commit window.
+- `git_history`: Git history is available and no shallow-clone boundary cuts the window of the latest 200 commits that change scanned sources.
 - `suppressions`: total and per-rule `smells: ignore` directives. Malformed or unknown directives are errors. Unused directives need a full scan, so `smells check` reports them.
 - `agents_contract`: `AGENTS.md` exists and is not empty.
 - `claude_import`: if a `CLAUDE.md` exists, it contains an `@AGENTS.md` import line.

@@ -411,7 +411,7 @@ fn detect_adoption_commit(
     }
     let ledger = crate::burn_rate::ledger_path(root)?;
     let entries = crate::burn_rate::load_ledger(&ledger);
-    crate::burn_rate::origin_for_pack(&entries, rule_pack)
+    crate::burn_rate::origin_for_pack(&entries, rule_pack, &crate::burn_rate::ledger_scope(root))
         .filter(|entry| entry.is_adoption)
         .map(|entry| entry.commit.clone())
 }
@@ -487,12 +487,13 @@ pub(crate) fn diagnose(
     };
     append_governance_checks(root, &policy_file, &mut checks);
     let next_steps = match (&resolved, &diagnostics) {
-        (Ok(policy_source), Some(_)) => next_steps(
+        (Ok(policy_source), Some(diagnostics)) => next_steps(
             root,
             policy_source,
             burndown.as_ref(),
             coverage_file.as_deref(),
             &checks,
+            diagnostics.blocking_findings,
         ),
         (Err(_), _) => missing_policy_steps(root),
         _ => Vec::new(),
@@ -634,28 +635,57 @@ fn next_steps(
     burndown: Option<&Burndown>,
     coverage_file: Option<&str>,
     checks: &[Check],
+    blocking: usize,
 ) -> Vec<String> {
     let mut steps = Vec::new();
     if let ResolvedPolicy::BuiltIn { .. } = policy_source {
         steps.push(init_policy_command(root, None));
     }
     // A check that would exit 2 is not a next step; the error has to be fixed first.
-    let errors = checks
-        .iter()
-        .filter(|check| check.status == Status::Error)
-        .collect::<Vec<_>>();
-    if !errors.is_empty() {
-        steps.push(
-            if errors.iter().any(|check| check.id == "scan") {
-                "fix the errors above (exclude intentionally broken files, such as parser \
-             fixtures, with exclude_directories in quality-policy.json), then rerun smells doctor"
-            } else {
-                "fix the errors above, then rerun smells doctor"
-            }
-            .into(),
-        );
+    if let Some(step) = error_step(checks) {
+        steps.push(step);
         return steps;
     }
+    let ratchet = burndown.filter(|entry| !entry.historical_checkpoint);
+    let check = check_command(root, policy_source, ratchet, coverage_file);
+    steps.push(check);
+    // Doctor reports health and exits 0 with blockers present; the gate does not.
+    // Say so, so the two exit codes never look contradictory.
+    if ratchet.is_none() && blocking > 0 {
+        steps.push(format!(
+            "without --base, smells check exits 1 until the {blocking} blocking finding(s) above \
+             are fixed or ignored (doctor exits 0: it reports health, it is not the gate); \
+             pass --base <ref> to fail only on findings new since <ref>"
+        ));
+    }
+    steps
+}
+
+/// The step that tells the user to fix the checks that errored, if any did.
+fn error_step(checks: &[Check]) -> Option<String> {
+    let mut errors = checks
+        .iter()
+        .filter(|check| check.status == Status::Error)
+        .peekable();
+    errors.peek()?;
+    Some(
+        if errors.any(|check| check.id == "scan") {
+            "fix the errors above (exclude intentionally broken files, such as parser \
+             fixtures, with exclude_directories in quality-policy.json), then rerun smells doctor"
+        } else {
+            "fix the errors above, then rerun smells doctor"
+        }
+        .into(),
+    )
+}
+
+/// The `smells check` command line that gates this folder.
+fn check_command(
+    root: &Path,
+    policy_source: &ResolvedPolicy,
+    ratchet: Option<&Burndown>,
+    coverage_file: Option<&str>,
+) -> String {
     let mut check = String::from("smells check");
     if root != Path::new(".") {
         let _ = write!(check, " --path {}", shell_path(root));
@@ -666,14 +696,13 @@ fn next_steps(
     {
         let _ = write!(check, " --policy {}", shell_path(path));
     }
-    if let Some(burndown) = burndown.filter(|entry| !entry.historical_checkpoint) {
+    if let Some(burndown) = ratchet {
         let _ = write!(check, " --base {}", shell_word(&burndown.base_ref));
         if let Some(coverage) = coverage_file {
             let _ = write!(check, " --coverage {}", shell_word(coverage));
         }
     }
-    steps.push(check);
-    steps
+    check
 }
 
 /// Whether two paths name the same file, compared as written when either is missing.
@@ -1129,6 +1158,7 @@ fn seed_burn_rate_ledger(
             commit: base.base_commit.clone(),
             commit_timestamp: git_commit_timestamp(root, &base.base_commit).unwrap_or(0),
             rule_pack: rule_pack.to_owned(),
+            scope: crate::burn_rate::ledger_scope(root),
             score: base.base_score,
             scanned_files: diagnostics.scanned_files,
             blocking: base.base_blocking,
@@ -1145,6 +1175,7 @@ fn seed_burn_rate_ledger(
             commit: head.clone(),
             commit_timestamp: git_commit_timestamp(root, "HEAD").unwrap_or(0),
             rule_pack: rule_pack.to_owned(),
+            scope: crate::burn_rate::ledger_scope(root),
             score: diagnostics.score,
             scanned_files: diagnostics.scanned_files,
             blocking: diagnostics.blocking_findings,
@@ -1530,7 +1561,7 @@ pub(crate) fn history_check(history: &History) -> Check {
         check(
             "git_history",
             Status::Error,
-            "shallow clone truncates the 200-commit history window; fetch full history (fetch-depth: 0)",
+            "shallow clone ends before the history window holds 200 source-changing commits; fetch full history (fetch-depth: 0)",
         )
     } else if !history.available {
         check(
@@ -1543,7 +1574,7 @@ pub(crate) fn history_check(history: &History) -> Check {
             "git_history",
             Status::Ok,
             format!(
-                "complete; {} commit(s) in the {HISTORY_WINDOW}-commit window change scanned sources",
+                "complete; read the latest {} source-changing commit(s) (window: {HISTORY_WINDOW})",
                 history.commits.len()
             ),
         )
@@ -2307,7 +2338,7 @@ mod tests {
             check(
                 "git_history",
                 Status::Ok,
-                "complete; 2 commit(s) in the 200-commit window change scanned sources"
+                "complete; read the latest 2 source-changing commit(s) (window: 200)"
             )
         );
         let shallow = History {
@@ -3253,7 +3284,7 @@ mod tests {
         };
         let burndown = empty_burndown("origin/main", false);
         assert_eq!(
-            next_steps(Path::new("."), &built_in, Some(&burndown), None, &[]),
+            next_steps(Path::new("."), &built_in, Some(&burndown), None, &[], 0),
             vec![
                 "smells init".to_string(),
                 "smells check --base origin/main".to_string(),
@@ -3265,7 +3296,8 @@ mod tests {
                 &built_in,
                 Some(&burndown),
                 Some("lcov.info"),
-                &[]
+                &[],
+                0
             ),
             vec![
                 "smells init".to_string(),
@@ -3280,7 +3312,8 @@ mod tests {
                 &file,
                 Some(&historical),
                 Some("lcov.info"),
-                &[]
+                &[],
+                0
             ),
             vec!["smells check --path app".to_string()]
         );
@@ -3291,20 +3324,32 @@ mod tests {
             Some(&historical),
             None,
             &scan_error,
+            0,
         );
         assert_eq!(blocked.len(), 2);
         assert_eq!(blocked[0], "smells init");
         assert!(blocked[1].contains("exclude_directories"), "{blocked:?}");
         let base_error = [check("base_ref", Status::Error, "unknown revision")];
         assert_eq!(
-            next_steps(Path::new("app"), &file, None, None, &base_error),
+            next_steps(Path::new("app"), &file, None, None, &base_error, 0),
             vec!["fix the errors above, then rerun smells doctor".to_string()]
         );
-        let steps = next_steps(Path::new("app"), &file, None, None, &[]);
+        let steps = next_steps(Path::new("app"), &file, None, None, &[], 0);
         assert_eq!(steps, vec!["smells check --path app".to_string()]);
+        let gated = next_steps(Path::new("app"), &file, None, None, &[], 3);
+        assert_eq!(gated[0], "smells check --path app");
+        assert!(
+            gated[1].starts_with("without --base, smells check exits 1 until the 3 blocking"),
+            "{gated:?}"
+        );
+        assert_eq!(
+            next_steps(Path::new("."), &built_in, Some(&burndown), None, &[], 3).len(),
+            2,
+            "a ratchet only fails on new findings, so no gate note"
+        );
         let named = ResolvedPolicy::File(PathBuf::from("my app/smells-policy.json"));
         assert_eq!(
-            next_steps(Path::new("my app"), &named, Some(&burndown), None, &[]),
+            next_steps(Path::new("my app"), &named, Some(&burndown), None, &[], 0),
             vec![
                 "smells check --path 'my app' --policy 'my app/smells-policy.json' --base origin/main"
                     .to_string()

@@ -19,6 +19,7 @@ mod migration;
 mod names;
 mod patterns;
 mod policy;
+mod policy_upgrade;
 mod portable;
 mod report;
 mod rule_runtime;

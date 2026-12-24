@@ -482,7 +482,7 @@ fn validate_policy_header(policy: &Policy, registry: &Registry) -> Result<(), St
     let current = env!("CARGO_PKG_VERSION");
     if policy.scanner_version != current {
         return Err(format!(
-            "scanner version does not match policy pin (policy pins {}, running {current}); update scanner_version in the policy or rerun `smells init --force`",
+            "scanner version does not match policy pin (policy pins {}, running {current}); run `smells policy upgrade` to move the policy to this scanner while keeping your modes and values",
             policy.scanner_version
         ));
     }
@@ -893,7 +893,7 @@ fn validate_rule_parameters(policy: &Policy, registry: &Registry) -> Result<(), 
         .collect::<Vec<_>>();
     if !drift.is_empty() {
         return Err(format!(
-            "rule version/parameter keys mismatch: {}; update those rule entries to the bundled contract (`smells rules`) or rerun `smells init --force` to start from the starter policy",
+            "rule version/parameter keys mismatch: {}; run `smells policy upgrade` to take the bundled contracts while keeping your modes and parameter values (`--dry-run` previews the changes)",
             drift.join("; ")
         ));
     }
@@ -1193,7 +1193,7 @@ mod tests {
             error.starts_with("rule version/parameter keys mismatch: ")
                 && error.contains(&format!("rust.function_arguments (policy parameters [legacy_key], scanner parameters [{name}])"))
                 && error.contains("rust.function_lines (policy v99, scanner v")
-                && error.ends_with("or rerun `smells init --force` to start from the starter policy"),
+                && error.ends_with("run `smells policy upgrade` to take the bundled contracts while keeping your modes and parameter values (`--dry-run` previews the changes)"),
             "{error}"
         );
     }
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(
             stale_err.contains("policy pins 0.0.0")
                 && stale_err.contains(env!("CARGO_PKG_VERSION"))
-                && stale_err.contains("smells init --force"),
+                && stale_err.contains("smells policy upgrade"),
             "{stale_err}"
         );
         assert!(invalid("/scope", json!("authored_source")));

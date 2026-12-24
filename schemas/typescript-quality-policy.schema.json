@@ -143,7 +143,7 @@
           "$ref": "#/$defs/selection_v2"
         },
         "typescript.divergent_change": {
-          "$ref": "#/$defs/selection_v2"
+          "$ref": "#/$defs/selection_v3"
         },
         "typescript.function_arguments": {
           "$ref": "#/$defs/selection_v2"
@@ -167,7 +167,7 @@
           "$ref": "#/$defs/selection_v2"
         },
         "typescript.shotgun_surgery": {
-          "$ref": "#/$defs/selection_v2"
+          "$ref": "#/$defs/selection_v3"
         },
         "typescript.temporary_fields": {
           "$ref": "#/$defs/selection_v2"

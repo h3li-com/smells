@@ -4,6 +4,31 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- **Compatibility:** `divergent_change` and `shotgun_surgery` move from version 2 to
+  version 3 in all three rule packs (`rust.`, `python.`, `typescript.`). The history
+  window now holds the latest 200 commits that change a scanned source file; commits
+  that change none (docs, CI, lockfiles, generated files) no longer take a slot, so a
+  repository with frequent non-source commits no longer sees a shorter co-change window
+  than one without. Existing policies report contract drift for these six rules until
+  upgraded: run `smells policy upgrade` (or take the matching starter policy). Shallow
+  clones are now reported as truncated only when Git ran out of history before the
+  window held 200 source-changing commits.
+- Add `smells policy upgrade [--path DIR] [--policy FILE] [--dry-run]`. It moves a
+  policy to the running scanner: updates `scanner_version`, takes the bundled version
+  of each drifted rule while keeping its mode and the parameter values that still
+  exist (new parameters get the bundled default, removed ones are dropped), removes
+  rules the pack no longer has, and adds new rules with the starter policy's mode.
+  Only the changed values are rewritten, so key order, formatting, and exceptions stay
+  as they were. The result must pass full policy validation or nothing is written.
+  `--dry-run` lists the changes and exits 1 when an upgrade is needed, 0 when none is.
+- The burn-rate ledger (`.git/smells/burn-rate.jsonl`) now keys trajectories by rule
+  pack *and* scanned folder. Two subprojects with the same language (for example two
+  Python services) used to overwrite each other's baseline and report a mixed
+  trajectory. Root-folder entries are written exactly as before; older ledger lines
+  stay with the repository-root trajectory and never leak into a subproject's.
+- `smells doctor` now says when `smells check` would exit 1: with blocking findings and
+  no `--base` ratchet, the next steps state that the check gate fails on existing
+  findings while doctor, a health report, exits 0, and how `--base <ref>` changes that.
 - Scope `smells check --staged --policy <dir>/<policy>.json` to the policy's folder, the
   same way `smells check --path <dir>` is scoped. Monorepo pre-commit hooks used to scan
   every staged source of that language in the whole repository with one subproject's
@@ -22,18 +47,22 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   `smells init` right after running it. Several standard files stop the scan and name them.
 - `smells init` checks a policy it keeps. When the scanner would reject it (for
   example a stale `scanner_version` pin), `init` prints `✗ policy` with the reason and
-  the exact `smells init --path <dir> --force` command, and exits 2 instead of
-  showing a green tick and suggesting a `doctor` run that fails.
+  the exact `smells policy upgrade --path <dir>` command (with
+  `smells init --path <dir> --force` as the replace-it fallback), and exits 2 instead
+  of showing a green tick and suggesting a `doctor` run that fails.
 - The `smells check` verdict line splits non-blocking CRAP estimates out of the review
   count (`650 non-blocking review signal(s) + 1186 CRAP estimate(s)`), so it uses the
   same review number as the burn-rate line printed under it.
-- `maximum_pairs budget exceeded` scan errors now name the policy key that completes
-  the scan (`raise limits.maximum_pairs in the policy file or scan a narrower --path`).
+- `maximum_pairs budget exceeded` scan errors now report the exact budget the scan
+  needs and the value to set (`this scan needs 412339 exact comparisons; policy limit
+  is 250000; set limits.maximum_pairs to at least 412339 ...`). Past the limit the join
+  keeps counting candidate pairs but never verifies them, so the scan still fails
+  closed and the starter limit is unchanged.
 - Non-UTF-8 source errors still fail closed, and now say how to proceed: convert the
   file to UTF-8 or add its folder name to `exclude_directories` in the policy file.
 - Policy rule contract drift now lists every drifted rule with its policy and scanner
   version (or parameter keys) in one error, instead of stopping at the first rule, and
-  says how to fix it (`smells rules` or `smells init --force`).
+  says how to fix it (`smells policy upgrade`, with `--dry-run` to preview).
 - On a commit the hook blocks, the burn-rate line now reads `Burn rate if this commit
   landed (...)`. The blocked commit is never recorded, so the line no longer looks like
   recorded history that disagrees with the ledger.

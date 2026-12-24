@@ -189,7 +189,7 @@
       }
     },
     "python.divergent_change": {
-      "version": 2,
+      "version": 3,
       "mode": "report",
       "parameters": {
         "minimum_changes": 3,
@@ -204,7 +204,7 @@
       }
     },
     "python.shotgun_surgery": {
-      "version": 2,
+      "version": 3,
       "mode": "report",
       "parameters": {
         "maximum_owners": 3

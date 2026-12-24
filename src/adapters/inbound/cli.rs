@@ -12,7 +12,7 @@ use crate::{
         model::{ScanRequest, ScanTarget},
         ports::inbound::Scanner,
     },
-    coverage, doctor, init, metrics, policy, report,
+    coverage, doctor, init, metrics, policy, policy_upgrade, report,
 };
 
 const HELP_OVERVIEW: &str = "\
@@ -28,6 +28,7 @@ Commands:
   smells doctor             Health check, governance preflight, category scorecard, and burn rate
   smells check              Scan files or staged changes against quality-policy.json
   smells policy show        Print the resolved policy rules, modes, and ignore guidance
+  smells policy upgrade     Move the policy to this scanner's rule contracts, keeping your modes and values
   smells contracts validate Validate quality-policy.json against the bundled rule-pack contract
   smells rules              Print the full rule-pack registry JSON
   smells --version          Print the scanner version
@@ -117,6 +118,26 @@ Examples:
   smells policy show
   smells policy show --format json";
 
+const HELP_POLICY_UPGRADE: &str = "\
+smells policy upgrade [--path DIR] [--policy FILE] [--dry-run]
+
+Move a policy to this scanner's rule contracts without starting over:
+  - Updates scanner_version and every drifted rule's version
+  - Keeps each rule's mode and the values of parameters that still exist
+  - New parameters take the bundled default; removed parameters and rules are dropped
+  - Rules the pack added are selected with the starter policy's mode
+  - Rewrites only the changed values; the rest of the file keeps its order and layout
+  - Writes nothing unless the result passes full policy validation
+
+Options:
+  --path DIR          Directory holding the policy (default: .)
+  --policy FILE       Explicit policy file (otherwise the standard policy file in --path)
+  --dry-run           Print the changes without writing; exits 1 when an upgrade is needed
+
+Examples:
+  smells policy upgrade
+  smells policy upgrade --path services/api --dry-run";
+
 const HELP_CONTRACTS_VALIDATE: &str = "\
 smells contracts validate [--policy FILE]
 
@@ -142,6 +163,7 @@ enum HelpTopic {
     Doctor,
     Check,
     PolicyShow,
+    PolicyUpgrade,
     ContractsValidate,
     Rules,
 }
@@ -151,6 +173,9 @@ fn help_topic(args: &[String]) -> HelpTopic {
         Some("init") => HelpTopic::Init,
         Some("doctor") => HelpTopic::Doctor,
         Some("check") => HelpTopic::Check,
+        Some("policy") if args.get(1).is_some_and(|word| word == "upgrade") => {
+            HelpTopic::PolicyUpgrade
+        }
         Some("policy") => HelpTopic::PolicyShow,
         Some("contracts") => HelpTopic::ContractsValidate,
         Some("rules") => HelpTopic::Rules,
@@ -165,6 +190,7 @@ fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Doctor => HELP_DOCTOR,
         HelpTopic::Check => HELP_CHECK,
         HelpTopic::PolicyShow => HELP_POLICY_SHOW,
+        HelpTopic::PolicyUpgrade => HELP_POLICY_UPGRADE,
         HelpTopic::ContractsValidate => HELP_CONTRACTS_VALIDATE,
         HelpTopic::Rules => HELP_RULES,
     }
@@ -177,6 +203,7 @@ enum Command {
     Rules(String),
     Validate(PathBuf),
     Show(ShowOptions),
+    Upgrade(UpgradeOptions),
     Check(CheckOptions),
     Doctor(DoctorOptions),
 }
@@ -242,6 +269,11 @@ struct CheckOptions {
     format: Option<String>,
     no_prompt: bool,
     selection: policy::SelectionOptions,
+}
+
+struct UpgradeOptions {
+    policy_path: PathBuf,
+    dry_run: bool,
 }
 
 struct ShowOptions {
@@ -608,8 +640,49 @@ fn subcommand(args: &[String]) -> Result<Command, CommandError> {
 fn two_word_subcommand(args: &[String]) -> Result<Command, CommandError> {
     match (args[0].as_str(), args.get(1).map(String::as_str)) {
         ("policy", Some("show")) => show_command(args),
+        ("policy", Some("upgrade")) => upgrade_command(args),
         ("contracts", Some("validate")) => operation_command(args, true),
         _ => Err(CommandError::Invalid("unknown command; use --help".into())),
+    }
+}
+
+fn upgrade_command(args: &[String]) -> Result<Command, CommandError> {
+    let mut pending = PendingUpgrade::default();
+    let mut rest = &args[2..];
+    while let Some((flag, after)) = rest.split_first() {
+        rest = pending.consume(flag, after)?;
+    }
+    let root = pending.root.unwrap_or_else(|| PathBuf::from("."));
+    Ok(Command::Upgrade(UpgradeOptions {
+        policy_path: policy_or_default(pending.policy_path, &root)?,
+        dry_run: pending.dry_run,
+    }))
+}
+
+#[derive(Default)]
+struct PendingUpgrade {
+    root: Option<PathBuf>,
+    policy_path: Option<PathBuf>,
+    dry_run: bool,
+}
+
+impl PendingUpgrade {
+    /// Applies one flag and returns the arguments after it.
+    fn consume<'a>(&mut self, flag: &str, after: &'a [String]) -> Result<&'a [String], String> {
+        if flag == "--dry-run" && !self.dry_run {
+            self.dry_run = true;
+            return Ok(after);
+        }
+        let slot = match flag {
+            "--path" => &mut self.root,
+            "--policy" => &mut self.policy_path,
+            _ => return Err(format!("unknown, repeated or invalid option: {flag}")),
+        };
+        let (value, after) = after
+            .split_first()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        set_once(slot, PathBuf::from(value), true, flag)?;
+        Ok(after)
     }
 }
 
@@ -957,8 +1030,17 @@ fn attach_burn_rate(options: &CheckOptions, report: &mut report::Report) {
     ) {
         return;
     }
-    let root = options.source.as_deref().unwrap_or(Path::new("."));
     let staged = options.source.is_none();
+    // A staged scan of a subproject policy reads that subproject's folder, so its
+    // trajectory is keyed to the same folder `doctor --path <folder>` uses.
+    let staged_root = staged
+        .then(|| crate::input::staged_root(&options.policy_path).ok())
+        .flatten();
+    let root = options
+        .source
+        .as_deref()
+        .or(staged_root.as_deref())
+        .unwrap_or(Path::new("."));
     report.burn_rate = burn_rate::track_check(root, report, staged);
 }
 
@@ -1233,6 +1315,7 @@ fn execute(parsed: Command, scanner: &dyn Scanner) -> Result<u8, String> {
         Command::Rules(rule_pack) => run_rules(&rule_pack),
         Command::Validate(policy_path) => validate_contracts(&policy_path),
         Command::Show(options) => show_policy(&options),
+        Command::Upgrade(options) => policy_upgrade::run(&options.policy_path, options.dry_run),
         Command::Check(options) => check(&options, scanner),
         Command::Doctor(options) => run_doctor(&options),
     }
@@ -1560,6 +1643,7 @@ mod tests {
             commit: commit.into(),
             commit_timestamp: 0,
             rule_pack: "python-v1".into(),
+            scope: String::new(),
             score: 50,
             scanned_files: 10,
             blocking,
