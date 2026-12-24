@@ -67,7 +67,7 @@ smells check --base origin/main
 ```
 
 ```text
-Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy smell(s) unchanged).
+Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy blocking smell(s) unchanged; 1 review, 0 ignored).
 Burn rate (since adoption 56e1659, across 12 commits (33d)): Blockers 70 -> 30 (-40, -57%) · Review 1 -> 1 (+0) · Improving · ~3.3 blockers burned/commit (~8.5/week) · ~9 commits to 0 blockers at this pace
 Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | legacy_review: 0 | delta: +1 | new_ignores: 0
   F000001 | blocking | python.function_arguments | orders.py:1:1 — Long Parameter List (`publish`: parameter count 8, matches > 7)

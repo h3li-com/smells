@@ -5130,8 +5130,8 @@ fn subproject_hook_skips_changes_outside_its_folder_but_scans_its_own_sources() 
     let outside = hook();
     assert_eq!(outside.status.code(), Some(0), "{outside:?}");
     assert!(
-        String::from_utf8_lossy(&outside.stdout).contains("scan skipped"),
-        "a source outside api/ is not this policy's scope: {outside:?}"
+        String::from_utf8_lossy(&outside.stdout).contains("nothing is staged under api/"),
+        "a source outside api/ is not this policy's scope, and the notice says so: {outside:?}"
     );
     workspace.source("api/src/lib.rs", "pub fn api() -> u8 { 2 }\n");
     workspace.git(&["add", "-A"]);

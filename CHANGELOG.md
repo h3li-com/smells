@@ -4,6 +4,13 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- The hook's skip notice names the policy's folder for a subproject hook
+  ("nothing is staged under backend/, the folder this policy scans") and says
+  "nothing is staged" for an empty commit, instead of "none of the 0 staged change(s)".
+- The `--base`/`--staged` verdict line says "legacy blocking smell(s)" and now ends with
+  the review and ignored totals, with CRAP estimates kept apart as in the plain verdict,
+  so it agrees with the burn-rate line printed under it.
+
 - The pre-commit hook (`smells check --staged --base HEAD`, default output) skips the
   scan when no staged change inside the policy's folder touches a file the scan reads:
   a scanned source (inline `smells: ignore` markers live there), a captured manifest,
