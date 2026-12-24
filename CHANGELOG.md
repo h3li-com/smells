@@ -26,6 +26,11 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   the hook summary and the Finding Log, and a legacy finding still counts as legacy
   there. The JSON report and `--format table` keep paths relative to the policy's
   `scope`.
+- The hook's burn-rate line is labelled `Lifetime burn rate` (or `Lifetime burn rate
+  if this commit landed`), so its since-adoption totals no longer read as this
+  commit's verdict. When the codebase changed size, doctor's trend line adds file
+  counts and blocker density (`files 300 -> 1400, blockers per 100 files 3.0 -> 3.1`),
+  and `doctor --format json` adds `base_files` and `current_files` to each burndown.
 - Faster scans on large Rust repositories. Migration inference checks for Refinery
   and SeaORM markers before it lexes a crate and compiles its regexes once, so a cold
   nushell scan drops from about 102 s to 24 s with identical findings. Staged and

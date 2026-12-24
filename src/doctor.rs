@@ -102,6 +102,10 @@ pub(crate) struct Burndown {
     pub base_ignored: usize,
     pub current_ignored: usize,
     pub ignored_delta: isize,
+    /// Scanned source files at the base and now, so a blocker count that grew
+    /// with the codebase reads against its density, not only its total.
+    pub base_files: usize,
+    pub current_files: usize,
     pub smell_deltas: Vec<SmellDelta>,
 }
 
@@ -1297,6 +1301,8 @@ pub(crate) fn burndown_between(
         base_ignored,
         current_ignored: current.ignored_findings,
         ignored_delta: current.ignored_findings.cast_signed() - base_ignored.cast_signed(),
+        base_files: base.map_or(0, |diag| diag.scanned_files),
+        current_files: current.scanned_files,
         smell_deltas,
     }
 }
@@ -1752,6 +1758,8 @@ fn burndown_to_json(burndown: &Burndown) -> Value {
         "base_ignored": burndown.base_ignored,
         "current_ignored": burndown.current_ignored,
         "ignored_delta": burndown.ignored_delta,
+        "base_files": burndown.base_files,
+        "current_files": burndown.current_files,
         "smell_deltas": burndown
             .smell_deltas
             .iter()
@@ -2232,9 +2240,33 @@ fn format_burn_rate_line(burndown: &Burndown, palette: Palette) -> String {
         format!(" · {pace}")
     };
     format!(
-        "Trend: {} · {blocking}, {review} {span}{pace_suffix}",
+        "Trend: {} · {blocking}, {review} {span}{}{pace_suffix}",
         palette.paint(trend_color, trend),
+        format_growth(burndown),
     )
+}
+
+/// ` · files 140 -> 610, blockers per 100 files 2.9 -> 3.1` when the codebase
+/// changed size, so a total that grew with the code is not read as decay alone.
+fn format_growth(burndown: &Burndown) -> String {
+    if burndown.base_files == 0 || burndown.base_files == burndown.current_files {
+        return String::new();
+    }
+    format!(
+        " · files {} -> {}, blockers per 100 files {} -> {}",
+        burndown.base_files,
+        burndown.current_files,
+        blocker_density(burndown.base_blocking, burndown.base_files),
+        blocker_density(burndown.current_blocking, burndown.current_files),
+    )
+}
+
+fn blocker_density(blocking: usize, files: usize) -> String {
+    // Blockers per 100 files in tenths, rounded half-up: blocking * 1000 / files.
+    let tenths = (blocking.saturating_mul(1000) + files / 2)
+        .checked_div(files)
+        .unwrap_or(0);
+    crate::burn_rate::format_tenths(tenths)
 }
 
 fn append_burndown_table(
@@ -3273,6 +3305,8 @@ mod tests {
             base_ignored: 0,
             current_ignored: 0,
             ignored_delta: 0,
+            base_files: 0,
+            current_files: 0,
             smell_deltas: Vec::new(),
         }
     }
@@ -3391,6 +3425,8 @@ mod tests {
             base_ignored: 0,
             current_ignored: 0,
             ignored_delta: 0,
+            base_files: 0,
+            current_files: 0,
             smell_deltas: Vec::new(),
         };
         let plain = Palette { color: false };
@@ -3456,6 +3492,19 @@ mod tests {
         burndown.blocking_delta = 1;
         burndown.review_delta = 0;
         assert_eq!(burn_rate_trend(&burndown), "Growing debt");
+
+        // A total that grew with the codebase also shows files and density.
+        burndown.base_blocking = 9;
+        burndown.current_blocking = 43;
+        burndown.blocking_delta = 34;
+        burndown.base_files = 300;
+        burndown.current_files = 1_400;
+        assert_eq!(
+            format_burn_rate_line(&burndown, plain),
+            "Trend: Growing debt · +34 blockers (+378%), +0 review across 2 commits · files 300 -> 1400, blockers per 100 files 3.0 -> 3.1 · ~17.0 blockers added/commit"
+        );
+        burndown.current_files = 300;
+        assert!(!format_burn_rate_line(&burndown, plain).contains("files"));
     }
 
     #[test]

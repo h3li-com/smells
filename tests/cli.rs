@@ -4563,7 +4563,7 @@ fn pre_commit_and_doctor_track_repo_maturation_across_commits() {
     assert_eq!(staged_paydown.status.code(), Some(0), "{staged_paydown:?}");
     let paydown_stdout = String::from_utf8(staged_paydown.stdout).unwrap();
     assert!(
-        paydown_stdout.contains("Burn rate (since adoption "),
+        paydown_stdout.contains("Lifetime burn rate (since adoption "),
         "{paydown_stdout}"
     );
     assert!(

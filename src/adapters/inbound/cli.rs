@@ -1257,17 +1257,18 @@ fn ratchet_verdict_explanation(
     )
 }
 
-/// A ratchet scan that blocks never lands, so its trajectory is only what the
-/// commit would do; say so instead of presenting it as recorded history.
+/// The hook verdict counts this commit; the burn rate counts the whole repository
+/// since its origin, so label it as the lifetime trend it is. A ratchet scan that
+/// blocks never lands, so its trajectory is only what the commit would do.
 fn hook_burn_rate_line(
     trajectory: &burn_rate::BurnRateTrajectory,
     counts: VerdictCounts,
     ratchet: bool,
 ) -> String {
     if ratchet && (counts.blocking > 0 || counts.errors > 0) {
-        burn_rate::format_terminal_line_labeled(trajectory, "Burn rate if this commit landed")
+        burn_rate::format_terminal_line(trajectory, "Lifetime burn rate if this commit landed")
     } else {
-        burn_rate::format_terminal_line(trajectory)
+        burn_rate::format_terminal_line(trajectory, "Lifetime burn rate")
     }
 }
 
@@ -1767,17 +1768,18 @@ mod tests {
             ignored: 0,
         };
         assert!(hook_burn_rate_line(&trajectory, counts, true)
-            .starts_with("Burn rate if this commit landed (since baseline abcdef1, across 3 commits): Blockers 99 -> 100"));
+            .starts_with("Lifetime burn rate if this commit landed (since baseline abcdef1, across 3 commits): Blockers 99 -> 100"));
         assert!(
             hook_burn_rate_line(&trajectory, counts, false)
-                .starts_with("Burn rate (since baseline")
+                .starts_with("Lifetime burn rate (since baseline")
         );
         let passed = VerdictCounts {
             blocking: 0,
             ..counts
         };
         assert!(
-            hook_burn_rate_line(&trajectory, passed, true).starts_with("Burn rate (since baseline")
+            hook_burn_rate_line(&trajectory, passed, true)
+                .starts_with("Lifetime burn rate (since baseline")
         );
         let errored = VerdictCounts {
             errors: 1,
@@ -1785,7 +1787,7 @@ mod tests {
         };
         assert!(
             hook_burn_rate_line(&trajectory, errored, true)
-                .starts_with("Burn rate if this commit landed"),
+                .starts_with("Lifetime burn rate if this commit landed"),
             "an erroring hook scan blocks the commit too"
         );
     }

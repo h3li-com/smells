@@ -470,13 +470,9 @@ pub(crate) fn trajectory_between(
     }
 }
 
-pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory) -> String {
-    format_terminal_line_labeled(trajectory, "Burn rate")
-}
-
-/// Same as [`format_terminal_line`] with a caller-chosen lead, used when the
-/// trajectory is a projection (a blocked commit that never reaches the ledger).
-pub(crate) fn format_terminal_line_labeled(trajectory: &BurnRateTrajectory, label: &str) -> String {
+/// The one-line terminal trajectory, led by `label` (the check summary says
+/// whether it is the lifetime trend or a blocked commit's projection).
+pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory, label: &str) -> String {
     let short_commit: String = trajectory.origin_commit.chars().take(7).collect();
     let span = format_span(trajectory.commits_elapsed, trajectory.days_elapsed);
     let blockers = format_transition(
@@ -650,7 +646,7 @@ mod tests {
         assert_eq!(trajectory.review_percent_change, Some(-33));
         assert_eq!(trajectory.trend, "Improving");
 
-        let terminal = format_terminal_line(&trajectory);
+        let terminal = format_terminal_line(&trajectory, "Burn rate");
         assert_eq!(
             terminal,
             "Burn rate (since adoption 56e1659, across 4 commits (14d)): Blockers 700 -> 300 (-400, -57%) · Review 120 -> 80 (-40, -33%) · Improving · ~100.0 blockers burned/commit (~200.0/week) · ~3 commits to 0 blockers at this pace"
@@ -666,7 +662,7 @@ mod tests {
         );
 
         let steady = trajectory_between("adoption", &origin, &origin, 0, 0);
-        assert!(!format_terminal_line(&steady).contains("burned/commit"));
+        assert!(!format_terminal_line(&steady, "Burn rate").contains("burned/commit"));
         assert!(!format_finding_log_line(&steady).contains("| pace:"));
     }
 
