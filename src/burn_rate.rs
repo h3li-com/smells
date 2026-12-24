@@ -86,13 +86,36 @@ fn matches_pack(entry: &BurnRateSnapshot, rule_pack: &str) -> bool {
     entry.rule_pack == rule_pack || entry.rule_pack.is_empty()
 }
 
-/// Returns the earliest recorded baseline matching `rule_pack` (or a legacy
-/// snapshot recorded before per-rule-pack scoping existed).
+/// Returns the policy-adoption snapshot for `rule_pack` when present, or else
+/// the earliest recorded baseline matching `rule_pack` (or a legacy entry).
 pub(crate) fn origin_for_pack<'a>(
     entries: &'a [BurnRateSnapshot],
     rule_pack: &str,
 ) -> Option<&'a BurnRateSnapshot> {
-    entries.iter().find(|entry| matches_pack(entry, rule_pack))
+    entries
+        .iter()
+        .find(|entry| matches_pack(entry, rule_pack) && entry.is_adoption)
+        .or_else(|| entries.iter().find(|entry| matches_pack(entry, rule_pack)))
+}
+
+/// Counts review signals excluding non-blocking `*.function_crap` estimates so
+/// `smells check` and `smells doctor` record apples-to-apples review counts in
+/// `.git/smells/burn-rate.jsonl` regardless of whether LCOV coverage was passed.
+pub(crate) fn comparable_review_count(report: &crate::report::Report) -> usize {
+    let non_blocking_crap = report
+        .evidence
+        .findings
+        .iter()
+        .filter(|finding| {
+            !finding.blocking
+                && finding.rule_id.ends_with(".function_crap")
+                && matches!(finding.status.as_str(), "indicator" | "reported_by_role")
+        })
+        .count();
+    report
+        .summary
+        .review_signals
+        .saturating_sub(non_blocking_crap)
 }
 
 /// Inserts or updates a `(commit, rule_pack)` snapshot, keeping entries ordered
@@ -173,6 +196,7 @@ fn track_ratchet_check(
     let mut entries = load_ledger(&path);
     let files = report.scanned_files.len();
     let rule_pack = crate::report::rule_pack(report);
+    let candidate_review = comparable_review_count(report);
     if !ratchet.reference_commit.is_empty() {
         let ref_snapshot = BurnRateSnapshot {
             commit: ratchet.reference_commit.clone(),
@@ -182,11 +206,11 @@ fn track_ratchet_check(
             score: crate::doctor::health_score(
                 files,
                 ratchet.reference_blockers,
-                ratchet.reference_review,
+                ratchet.reference_comparable_review,
             ),
             scanned_files: files,
             blocking: ratchet.reference_blockers,
-            review: ratchet.reference_review,
+            review: ratchet.reference_comparable_review,
             ignored: ratchet.reference_suppressions,
             is_adoption: false,
         };
@@ -202,14 +226,10 @@ fn track_ratchet_check(
         },
         commit_timestamp: crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0),
         rule_pack: rule_pack.to_owned(),
-        score: crate::doctor::health_score(
-            files,
-            ratchet.candidate_blockers,
-            report.summary.review_signals,
-        ),
+        score: crate::doctor::health_score(files, ratchet.candidate_blockers, candidate_review),
         scanned_files: files,
         blocking: ratchet.candidate_blockers,
-        review: report.summary.review_signals,
+        review: candidate_review,
         ignored: ratchet.candidate_suppressions,
         is_adoption: false,
     };
@@ -232,18 +252,15 @@ fn track_working_tree_check(
     let head_ts = crate::doctor::git_commit_timestamp(root, "HEAD").unwrap_or(0);
     let files = report.scanned_files.len();
     let rule_pack = crate::report::rule_pack(report);
+    let review = comparable_review_count(report);
     let current = BurnRateSnapshot {
         commit: head.clone(),
         commit_timestamp: head_ts,
         rule_pack: rule_pack.to_owned(),
-        score: crate::doctor::health_score(
-            files,
-            report.summary.blocking_findings,
-            report.summary.review_signals,
-        ),
+        score: crate::doctor::health_score(files, report.summary.blocking_findings, review),
         scanned_files: files,
         blocking: report.summary.blocking_findings,
-        review: report.summary.review_signals,
+        review,
         ignored: report.summary.ignored_findings,
         is_adoption: false,
     };
@@ -275,12 +292,11 @@ pub(crate) fn percent_change(base: usize, delta: isize) -> Option<isize> {
         return None;
     }
     let abs_pct = (delta.unsigned_abs().saturating_mul(100) + base / 2) / base;
-    let signed = abs_pct.cast_signed();
-    match delta.cmp(&0) {
-        Ordering::Less => Some(-signed),
-        Ordering::Greater => Some(signed),
-        Ordering::Equal => None,
+    if abs_pct == 0 {
+        return None;
     }
+    let signed = abs_pct.cast_signed();
+    Some(if delta.is_negative() { -signed } else { signed })
 }
 
 pub(crate) fn trend_label(blocking_delta: isize, review_delta: isize) -> &'static str {
@@ -295,6 +311,14 @@ pub(crate) fn format_tenths(tenths: usize) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
+fn format_rate(tenths: usize) -> String {
+    if tenths == 0 {
+        "<0.1".into()
+    } else {
+        format!("~{}", format_tenths(tenths))
+    }
+}
+
 pub(crate) fn format_span(commits: usize, days: usize) -> String {
     if commits == 0 {
         return "in uncommitted changes".into();
@@ -306,6 +330,10 @@ pub(crate) fn format_span(commits: usize, days: usize) -> String {
         format!("across {commits} {noun}")
     }
 }
+
+/// Beyond this many commits a linear projection says nothing useful, so the
+/// ETA is reported as a bound instead of a falsely precise count.
+const ETA_HORIZON_COMMITS: usize = 1000;
 
 pub(crate) fn format_metric_pace(
     delta: isize,
@@ -325,16 +353,23 @@ pub(crate) fn format_metric_pace(
     let abs_delta = delta.unsigned_abs();
     let per_commit_tenths = (abs_delta.saturating_mul(10) + commits / 2) / commits;
     let mut pace = format!(
-        "~{} {unit} {direction}/commit",
-        format_tenths(per_commit_tenths)
+        "{} {unit} {direction}/commit",
+        format_rate(per_commit_tenths)
     );
     if days >= 3 {
         let per_week_tenths = (abs_delta.saturating_mul(70) + days / 2) / days;
-        let _ = write!(pace, " (~{}/week)", format_tenths(per_week_tenths));
+        let _ = write!(pace, " ({}/week)", format_rate(per_week_tenths));
     }
     if burned && current > 0 {
         let remaining = current.saturating_mul(commits).div_ceil(abs_delta);
-        let _ = write!(pace, " · ~{remaining} commits to 0 {unit} at this pace");
+        if remaining > ETA_HORIZON_COMMITS {
+            let _ = write!(
+                pace,
+                " · over {ETA_HORIZON_COMMITS} commits to 0 {unit} at this pace"
+            );
+        } else {
+            let _ = write!(pace, " · ~{remaining} commits to 0 {unit} at this pace");
+        }
     }
     pace
 }
@@ -402,6 +437,12 @@ pub(crate) fn trajectory_between(
 }
 
 pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory) -> String {
+    format_terminal_line_labeled(trajectory, "Burn rate")
+}
+
+/// Same as [`format_terminal_line`] with a caller-chosen lead, used when the
+/// trajectory is a projection (a blocked commit that never reaches the ledger).
+pub(crate) fn format_terminal_line_labeled(trajectory: &BurnRateTrajectory, label: &str) -> String {
     let short_commit: String = trajectory.origin_commit.chars().take(7).collect();
     let span = format_span(trajectory.commits_elapsed, trajectory.days_elapsed);
     let blockers = format_transition(
@@ -430,7 +471,7 @@ pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory) -> String {
         format!(" · {pace}")
     };
     format!(
-        "Burn rate (since {} {short_commit}, {span}): Blockers {blockers} · Review {review} · {}{pace_suffix}",
+        "{label} (since {} {short_commit}, {span}): Blockers {blockers} · Review {review} · {}{pace_suffix}",
         trajectory.origin_label, trajectory.trend
     )
 }
@@ -499,6 +540,8 @@ mod tests {
     fn percent_change_and_trend_label_handle_all_directions_and_zero_base() {
         assert_eq!(percent_change(0, 5), None);
         assert_eq!(percent_change(100, 0), None);
+        assert_eq!(percent_change(241, 1), None);
+        assert_eq!(percent_change(241, -1), None);
         assert_eq!(percent_change(700, -400), Some(-57));
         assert_eq!(percent_change(100, 25), Some(25));
         assert_eq!(percent_change(8, -1), Some(-13));
@@ -526,6 +569,14 @@ mod tests {
         assert_eq!(format_metric_pace(-10, 5, "blockers", 0, 7), "");
         assert_eq!(format_metric_pace(0, 5, "blockers", 4, 7), "");
         assert_eq!(
+            format_metric_pace(-2, 1685, "review", 34, 5),
+            "~0.1 review burned/commit (~2.8/week) · over 1000 commits to 0 review at this pace"
+        );
+        assert_eq!(
+            format_metric_pace(-1, 1000, "review", 1, 0),
+            "~1.0 review burned/commit · ~1000 commits to 0 review at this pace"
+        );
+        assert_eq!(
             format_pace_for_deltas(-400, 300, -40, 80, 10, 14),
             "~40.0 blockers burned/commit (~200.0/week) · ~8 commits to 0 blockers at this pace"
         );
@@ -536,6 +587,10 @@ mod tests {
         assert_eq!(
             format_pace_for_deltas(0, 0, 6, 46, 2, 2),
             "~3.0 review added/commit"
+        );
+        assert_eq!(
+            format_metric_pace(1, 5, "blockers", 100, 1000),
+            "<0.1 blockers added/commit (<0.1/week)"
         );
         assert_eq!(format_pace_for_deltas(0, 0, 0, 0, 5, 10), "");
         assert_eq!(format_span(0, 0), "in uncommitted changes");
@@ -664,6 +719,7 @@ mod tests {
             regressed_blockers: 0,
             legacy_within_envelope: 2,
             reference_review: 2,
+            reference_comparable_review: 2,
             legacy_review: 2,
             legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -2,
@@ -779,5 +835,66 @@ mod tests {
         upsert_snapshot(&mut legacy_entries, upgraded, true);
         assert_eq!(legacy_entries.len(), 1);
         assert_eq!(legacy_entries[0].rule_pack, "rust-v1");
+
+        // An adoption snapshot takes precedence over an earlier pre-adoption baseline.
+        let mut adopted_entries = vec![snapshot("pre_adopt", 50, 20, 5)];
+        let mut adopt = snapshot("adopt_commit", 100, 18, 4);
+        adopt.is_adoption = true;
+        upsert_snapshot(&mut adopted_entries, adopt, true);
+        assert_eq!(
+            origin_for_pack(&adopted_entries, "rust-v1").unwrap().commit,
+            "adopt_commit"
+        );
+    }
+
+    #[test]
+    fn comparable_review_count_excludes_only_non_blocking_crap_reviews() {
+        let mut report = make_test_report(1, 3, None);
+        let policy_text = include_str!("../examples/quality-policy.json");
+        let registry = crate::policy::registry_for_policy(policy_text).unwrap();
+        let policy = crate::policy::parse(policy_text, &registry).unwrap();
+        let loc = crate::report::Location {
+            path: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+        };
+        for symbol in ["f_est", "f_block", "f_ignored"] {
+            report.finding(
+                &policy,
+                "rust.function_crap",
+                symbol,
+                &loc,
+                "crap",
+                serde_json::json!(12),
+                ">",
+                serde_json::json!(10),
+                true,
+                serde_json::json!({}),
+            );
+        }
+        report.finding(
+            &policy,
+            "rust.data_class",
+            "S",
+            &loc,
+            "fields",
+            serde_json::json!(3),
+            ">=",
+            serde_json::json!(2),
+            true,
+            serde_json::json!({}),
+        );
+        // Non-blocking CRAP indicator (excluded), blocking CRAP (not excluded), ignored CRAP
+        // (not excluded), and non-CRAP review indicator (kept).
+        report.evidence.findings[0].blocking = false;
+        report.evidence.findings[0].status = "indicator".into();
+        report.evidence.findings[1].blocking = true;
+        report.evidence.findings[1].status = "violation".into();
+        report.evidence.findings[2].blocking = false;
+        report.evidence.findings[2].status = "ignored_match".into();
+        report.evidence.findings[3].blocking = false;
+        report.evidence.findings[3].status = "indicator".into();
+        report.summary.review_signals = 2;
+        assert_eq!(comparable_review_count(&report), 1);
     }
 }

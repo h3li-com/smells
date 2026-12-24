@@ -45,6 +45,14 @@ fn text(bytes: Vec<u8>, label: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("non-UTF-8 input: {label}"))
 }
 
+/// Decodes a scanned source file. The scan still fails closed on bytes it cannot
+/// read, but the error names the policy key that keeps fixtures out of the scan.
+fn source_text(bytes: Vec<u8>, name: &str) -> Result<String, String> {
+    text(bytes, name).map_err(|error| {
+        format!("{error}; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file")
+    })
+}
+
 fn excluded(path: &Path, policy: &Policy) -> bool {
     path.components().any(|c| matches!(c,Component::Normal(s) if policy.exclude_directories.iter().any(|e|s == e.as_str())))
 }
@@ -258,7 +266,7 @@ fn capture_working_file(
         return Err("backslash source paths are not supported in the portable corpus".into());
     }
     let bytes = fs::read(path).map_err(|e| format!("cannot read {name}: {e}"))?;
-    let source = text(bytes, &name)?;
+    let source = source_text(bytes, &name)?;
     if is_manifest {
         corpus.manifests.insert(name, source);
     } else {
@@ -883,7 +891,7 @@ fn capture_staged_blob(
             format!("staged source is not a regular file: {name}")
         });
     }
-    text(git(root, &["cat-file", "blob", oid])?, name)
+    source_text(git(root, &["cat-file", "blob", oid])?, name)
 }
 
 fn capture_staged_artifact(
@@ -1176,13 +1184,24 @@ fn captured_input(
 
 fn staged_evidence(
     root: &Path,
+    scope: &Path,
     entries: &IndexEntries,
     evidence_path: Option<&Path>,
 ) -> Result<Option<Vec<u8>>, String> {
     let Some(path) = evidence_path else {
         return Ok(None);
     };
-    let name = validate_staged_policy_path(path)?;
+    validate_staged_policy_path(path)?;
+    let name = path
+        .strip_prefix(scope)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| {
+            format!(
+                "provider evidence must be inside the policy folder {}",
+                scope.display()
+            )
+        })?;
     let (mode, oid) = entries.get(name).ok_or("provider evidence is not staged")?;
     if !matches!(mode.as_str(), "100644" | "100755") {
         return Err("staged provider evidence is not a regular file".into());
@@ -1190,8 +1209,42 @@ fn staged_evidence(
     Ok(Some(git(root, &["cat-file", "blob", oid])?))
 }
 
+/// Splits a repository-relative staged policy path into its folder and file name.
+///
+/// A policy inside a subproject folder governs only that folder, so a staged scan
+/// reads the same files `smells check --path <folder>` reads and reports the same
+/// subproject-relative paths.
+fn staged_scope(policy_path: &Path) -> Result<(PathBuf, &str), String> {
+    validate_staged_policy_path(policy_path)?;
+    let name = policy_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("staged policy path names no file")?;
+    let scope = policy_path.parent().unwrap_or(Path::new("")).to_path_buf();
+    Ok((scope, name))
+}
+
+/// The folder a staged scan runs Git from: the repository root joined with `scope`.
+fn staged_root_for(scope: &Path) -> Result<PathBuf, String> {
+    let root = repository_root()?.join(scope);
+    if root.is_dir() {
+        Ok(root)
+    } else {
+        Err(format!(
+            "staged policy folder {} is not a directory in the work tree",
+            scope.display()
+        ))
+    }
+}
+
+/// The folder a staged scan of `policy_path` reads, for resolving coverage paths.
+pub(crate) fn staged_root(policy_path: &Path) -> Result<PathBuf, String> {
+    staged_root_for(&staged_scope(policy_path)?.0)
+}
+
 struct StagedCapture {
     root: PathBuf,
+    scope: PathBuf,
     initial: Vec<u8>,
     entries: IndexEntries,
     policy_text: String,
@@ -1203,13 +1256,14 @@ fn staged_capture(
     policy_path: &Path,
     selection: &SelectionOptions,
 ) -> Result<StagedCapture, String> {
-    let policy_name = validate_staged_policy_path(policy_path)?;
-    let root = repository_root()?;
+    let (scope, policy_name) = staged_scope(policy_path)?;
+    let root = staged_root_for(&scope)?;
     let initial = git(&root, &["ls-files", "--stage", "-z"])?;
     let entries = parse_index(&initial)?;
     let (policy_text, registry, policy) = staged_policy(&root, &entries, policy_name, selection)?;
     Ok(StagedCapture {
         root,
+        scope,
         initial,
         entries,
         policy_text,
@@ -1258,7 +1312,12 @@ pub(crate) fn staged(
 ) -> Result<(CapturedInput, Option<Vec<u8>>), String> {
     let capture = staged_capture(policy_path, selection)?;
     let snapshot = staged_snapshot(&capture)?;
-    let evidence = staged_evidence(&capture.root, &capture.entries, evidence_path)?;
+    let evidence = staged_evidence(
+        &capture.root,
+        &capture.scope,
+        &capture.entries,
+        evidence_path,
+    )?;
     validate_stable_index(&capture.root, &capture.initial)?;
     let input = captured_input(
         snapshot,
@@ -1414,7 +1473,7 @@ pub(crate) fn git_ref_for_staged(
     selection: &SelectionOptions,
 ) -> Result<crate::core::model::ReferenceSnapshot, String> {
     let capture = staged_capture(policy_path, selection)?;
-    let rel = validate_staged_policy_path(policy_path)?;
+    let (_, rel) = staged_scope(policy_path)?;
     capture_git_ref(
         &capture.root,
         reference_ref,
@@ -1462,6 +1521,19 @@ pub(crate) fn git_ref_for_working_tree_with_policy_text(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn non_utf8_source_error_names_the_file_and_the_exclusion_key() {
+        let error = source_text(vec![0xff, 0xfe], "tests/snapshots/sample.rs").unwrap_err();
+        assert_eq!(
+            error,
+            "non-UTF-8 input: tests/snapshots/sample.rs; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file"
+        );
+        assert_eq!(
+            source_text(b"fn ok() {}".to_vec(), "ok.rs").unwrap(),
+            "fn ok() {}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

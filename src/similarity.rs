@@ -142,9 +142,13 @@ fn reference_jaccard_pairs(
     Ok(matches)
 }
 
+/// Tells the developer how to finish an incomplete scan without guessing.
+const PAIR_BUDGET_HINT: &str =
+    "raise `limits.maximum_pairs` in the policy file or scan a narrower --path";
+
 fn pair_budget_error(charged: usize, maximum_pairs: usize) -> String {
     format!(
-        "maximum_pairs budget exceeded: charged {charged} exact comparisons; policy limit is {maximum_pairs}"
+        "maximum_pairs budget exceeded: charged {charged} exact comparisons; policy limit is {maximum_pairs}; {PAIR_BUDGET_HINT}"
     )
 }
 
@@ -983,7 +987,7 @@ mod tests {
         match exact_jaccard_pairs(&lists, 4, 10_000, 1, |_, _| false) {
             Err(error) => assert_eq!(
                 error,
-                "maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1"
+                "maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
             ),
             Ok(_) => panic!("pair budget should fail closed"),
         }

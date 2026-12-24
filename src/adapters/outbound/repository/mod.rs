@@ -60,7 +60,11 @@ fn capture_staged(request: &ScanRequest<'_>) -> Result<CapturedRepository, Strin
         request.selection,
     )?;
     if request.coverage_path.is_some() {
-        attach_coverage(&mut captured, &input::repository_root()?, request)?;
+        attach_coverage(
+            &mut captured,
+            &input::staged_root(request.policy_path)?,
+            request,
+        )?;
     }
     let reference = request
         .base_ref

@@ -13,6 +13,7 @@ use std::{
 
 use crate::{doctor, input};
 
+const DEFAULT_POLICY_FILE: &str = "quality-policy.json";
 const GITIGNORE_ARTIFACTS: [&str; 3] = ["smells-findings.log", "smells-report.json", "lcov.info"];
 
 #[derive(Debug, Eq, PartialEq)]
@@ -49,6 +50,9 @@ pub(crate) struct InitOutcome {
     pub rule_pack: &'static str,
     pub policy_path: PathBuf,
     pub policy_action: PolicyAction,
+    /// Why a kept policy cannot be scanned with (for example a stale version pin),
+    /// so `init` never reports a setup the next command will reject.
+    pub kept_policy_error: Option<String>,
     pub gitignore_path: PathBuf,
     pub gitignore_added: Vec<&'static str>,
     pub hook: Option<HookOutcome>,
@@ -57,40 +61,80 @@ pub(crate) struct InitOutcome {
 pub(crate) fn run(options: &InitOptions) -> Result<u8, String> {
     let outcome = apply(options)?;
     print!("{}", format_outcome(&outcome, options));
-    Ok(0)
+    Ok(if outcome.kept_policy_error.is_some() {
+        2
+    } else {
+        0
+    })
 }
 
 pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
     if !options.path.is_dir() {
         return Err(format!("{} is not a directory", options.path.display()));
     }
-    let (rule_pack, policy_text) = resolve_starter(&options.path, options.rule_pack.as_deref())?;
+    let policy_name = policy_file_name(&options.path)?;
+    let (rule_pack, policy_text) =
+        resolve_starter(&options.path, policy_name, options.rule_pack.as_deref())?;
     let hook = if options.hook {
-        Some(install_pre_commit_hook(&options.path, options.force)?)
+        Some(install_pre_commit_hook(
+            &options.path,
+            policy_name,
+            options.force,
+        )?)
     } else {
         None
     };
-    let policy_path = options.path.join("quality-policy.json");
+    let policy_path = options.path.join(policy_name);
     let policy_action = write_policy(&policy_path, policy_text, options.force)?;
+    let kept_policy_error = match policy_action {
+        PolicyAction::Kept => policy_error(&policy_path),
+        PolicyAction::Created | PolicyAction::Overwritten => None,
+    };
     let (gitignore_path, gitignore_added) = update_gitignore(&options.path)?;
     Ok(InitOutcome {
         rule_pack,
         policy_path,
         policy_action,
+        kept_policy_error,
         gitignore_path,
         gitignore_added,
         hook,
     })
 }
 
+/// The policy file `init` manages: the one standard policy file already in `root`,
+/// or `quality-policy.json` when there is none. Several standard files are
+/// ambiguous, so `init` refuses instead of guessing which one the gate reads.
+fn policy_file_name(root: &Path) -> Result<&'static str, String> {
+    match doctor::standard_policy_files(root).as_slice() {
+        [] => Ok(DEFAULT_POLICY_FILE),
+        [single] => Ok(single),
+        found => Err(format!(
+            "multiple policy files found in {} ({}); keep one of them, then rerun `smells init`",
+            root.display(),
+            found.join(", ")
+        )),
+    }
+}
+
+fn existing_policy_pack(root: &Path, policy_name: &str) -> Option<(&'static str, &'static str)> {
+    let text = fs::read_to_string(root.join(policy_name)).ok()?;
+    let registry = crate::policy::registry_for_policy(&text).ok()?;
+    doctor::starter_policy_by_pack(&registry.rule_pack)
+}
+
 fn resolve_starter(
     root: &Path,
+    policy_name: &str,
     explicit_pack: Option<&str>,
 ) -> Result<(&'static str, &'static str), String> {
     if let Some(pack) = explicit_pack {
         return doctor::starter_policy_by_pack(pack).ok_or_else(|| {
             format!("unknown rule pack `{pack}`; choose rust-v1, python-v1, or typescript-v1")
         });
+    }
+    if let Some(starter) = existing_policy_pack(root, policy_name) {
+        return Ok(starter);
     }
     doctor::infer_starter_pack(root).map_err(|_| ambiguous_pack_error(root))
 }
@@ -123,6 +167,17 @@ fn write_policy(path: &Path, text: &str, force: bool) -> Result<PolicyAction, St
     };
     fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(action)
+}
+
+/// The error `smells check` would raise for this policy file, if any.
+fn policy_error(path: &Path) -> Option<String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => return Some(format!("cannot read policy: {error}")),
+    };
+    crate::policy::registry_for_policy(&text)
+        .and_then(|registry| crate::policy::parse(&text, &registry))
+        .err()
 }
 
 fn update_gitignore(root: &Path) -> Result<(PathBuf, Vec<&'static str>), String> {
@@ -205,20 +260,18 @@ fn git_pre_commit_hook_path(root: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn repo_relative_policy(root: &Path) -> Option<String> {
+/// The `--policy` value the hook must pass, or `None` when `smells check` already
+/// finds the policy by default (`quality-policy.json` at the repository root).
+fn repo_relative_policy(root: &Path, policy_name: &str) -> Option<String> {
     let repo_root = input::repository_root_of(root)
         .ok()
         .and_then(|path| fs::canonicalize(path).ok())?;
     let target = fs::canonicalize(root).ok()?;
     let rel = target.strip_prefix(&repo_root).ok()?;
-    if rel.as_os_str().is_empty() {
+    if rel.as_os_str().is_empty() && policy_name == DEFAULT_POLICY_FILE {
         return None;
     }
-    Some(
-        rel.join("quality-policy.json")
-            .to_string_lossy()
-            .replace('\\', "/"),
-    )
+    Some(rel.join(policy_name).to_string_lossy().replace('\\', "/"))
 }
 
 fn policy_flag(policy_rel: Option<&str>) -> String {
@@ -249,9 +302,13 @@ fn hook_already_runs(existing: &str, policy_rel: Option<&str>) -> bool {
     }
 }
 
-fn install_pre_commit_hook(root: &Path, force: bool) -> Result<HookOutcome, String> {
+fn install_pre_commit_hook(
+    root: &Path,
+    policy_name: &str,
+    force: bool,
+) -> Result<HookOutcome, String> {
     let hook_path = git_pre_commit_hook_path(root)?;
-    let policy_rel = repo_relative_policy(root);
+    let policy_rel = repo_relative_policy(root, policy_name);
     let command = hook_command(policy_rel.as_deref());
     if !hook_path.exists() {
         return create_new_hook(hook_path, policy_rel.as_deref(), command);
@@ -369,7 +426,18 @@ fn hook_summary_line(hook: &HookOutcome) -> String {
 
 pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> String {
     let mut out = format!("smells init ({})\n", outcome.rule_pack);
-    let _ = writeln!(out, "  ✓ policy     {}", policy_summary_line(outcome));
+    match &outcome.kept_policy_error {
+        None => {
+            let _ = writeln!(out, "  ✓ policy     {}", policy_summary_line(outcome));
+        }
+        Some(error) => {
+            let _ = writeln!(
+                out,
+                "  ✗ policy     kept existing {}, but smells cannot use it: {error}",
+                outcome.policy_path.display()
+            );
+        }
+    }
     let _ = writeln!(out, "  ✓ gitignore  {}", gitignore_summary_line(outcome));
     if let Some(hook) = &outcome.hook {
         let _ = writeln!(out, "  ✓ hook       {}", hook_summary_line(hook));
@@ -380,6 +448,13 @@ pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> St
         format!(" --path {}", doctor::shell_path(&options.path))
     };
     out.push_str("\nNext steps\n");
+    if outcome.kept_policy_error.is_some() {
+        let _ = writeln!(
+            out,
+            "  1. fix the policy error above, or rerun `smells init{path_arg} --force` to replace it with the starter policy"
+        );
+        return out;
+    }
     let _ = writeln!(
         out,
         "  1. smells doctor{path_arg}          # check codebase health and smell burn rate"
@@ -802,6 +877,102 @@ mod tests {
         .unwrap_err();
         assert!(
             err.contains("smells check --staged --policy api/quality-policy.json --base HEAD"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_reads_existing_policy_pack_in_multi_manifest_repo() {
+        let dir = temp_dir("multi-manifest-existing-policy");
+        init_git(&dir);
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"pkg\"\n").unwrap();
+        fs::write(dir.join("pyproject.toml"), "[project]\nname = \"pkg\"\n").unwrap();
+        fs::write(dir.join("package.json"), "{}").unwrap();
+        fs::write(
+            dir.join("quality-policy.json"),
+            include_str!("../examples/quality-policy.json"),
+        )
+        .unwrap();
+
+        let outcome = apply(&hook_opts(&dir, None, false)).unwrap();
+        assert_eq!(outcome.rule_pack, "rust-v1");
+        assert_eq!(outcome.policy_action, PolicyAction::Kept);
+        assert_eq!(outcome.hook.as_ref().unwrap().action, HookAction::Created);
+
+        // Corrupt existing policy falls back to normal ambiguity error instead of panicking.
+        fs::write(dir.join("quality-policy.json"), "not json").unwrap();
+        assert!(apply(&hook_opts(&dir, None, false)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_reuses_an_existing_standard_policy_file_instead_of_adding_a_second() {
+        let dir = temp_dir("existing-smells-policy");
+        init_git(&dir);
+        fs::create_dir_all(dir.join("backend")).unwrap();
+        fs::write(
+            dir.join("backend/pyproject.toml"),
+            "[project]\nname = \"api\"\n",
+        )
+        .unwrap();
+        let custom = include_str!("../examples/python-quality-policy.json");
+        fs::write(dir.join("backend/smells-policy.json"), custom).unwrap();
+
+        let outcome = apply(&hook_opts(&dir.join("backend"), None, false)).unwrap();
+        assert_eq!(outcome.policy_path, dir.join("backend/smells-policy.json"));
+        assert_eq!(outcome.policy_action, PolicyAction::Kept);
+        assert_eq!(outcome.rule_pack, "python-v1");
+        assert_eq!(outcome.kept_policy_error, None);
+        assert!(!dir.join("backend/quality-policy.json").exists());
+        assert_eq!(
+            outcome.hook.as_ref().unwrap().command,
+            "smells check --staged --policy backend/smells-policy.json --base HEAD"
+        );
+        assert_eq!(
+            doctor::standard_policy_files(&dir.join("backend")),
+            vec!["smells-policy.json"]
+        );
+
+        // At the repository root a non-default name still needs an explicit --policy,
+        // because `smells check` only finds quality-policy.json by itself.
+        fs::write(dir.join("pyproject.toml"), "[project]\nname = \"root\"\n").unwrap();
+        fs::write(dir.join("python-quality-policy.json"), custom).unwrap();
+        let root = apply(&hook_opts(&dir, None, true)).unwrap();
+        assert_eq!(root.policy_path, dir.join("python-quality-policy.json"));
+        assert_eq!(root.policy_action, PolicyAction::Overwritten);
+        assert_eq!(
+            root.hook.as_ref().unwrap().command,
+            "smells check --staged --policy python-quality-policy.json --base HEAD"
+        );
+
+        // A kept policy the scanner would reject is reported, not shown as a green tick.
+        let stale = custom.replace(
+            &format!("\"scanner_version\": \"{}\"", env!("CARGO_PKG_VERSION")),
+            "\"scanner_version\": \"0.0.1\"",
+        );
+        assert_ne!(stale, custom);
+        fs::write(dir.join("backend/smells-policy.json"), &stale).unwrap();
+        let options = hook_opts(&dir.join("backend"), None, false);
+        let kept = apply(&options).unwrap();
+        let error = kept.kept_policy_error.as_deref().unwrap();
+        assert!(error.contains("policy pins 0.0.1"), "{error}");
+        let text = format_outcome(&kept, &options);
+        assert!(text.contains("  ✗ policy     kept existing"), "{text}");
+        assert!(
+            text.contains("rerun `smells init --path ") && text.contains(" --force` to replace it"),
+            "{text}"
+        );
+        assert!(!text.contains("smells doctor"), "{text}");
+
+        // Two standard files are ambiguous: refuse instead of guessing which one gates.
+        fs::write(dir.join("backend/quality-policy.json"), custom).unwrap();
+        let err = apply(&hook_opts(&dir.join("backend"), None, false)).unwrap_err();
+        assert!(
+            err.contains("multiple policy files found")
+                && err.contains("quality-policy.json, smells-policy.json"),
             "{err}"
         );
 

@@ -479,8 +479,12 @@ fn validate_policy_header(policy: &Policy, registry: &Registry) -> Result<(), St
     if policy.schema_version != 2 || policy.rule_pack != registry.rule_pack {
         return Err("policy schema/rule-pack version mismatch".into());
     }
-    if policy.scanner_version != env!("CARGO_PKG_VERSION") {
-        return Err("scanner version does not match policy pin".into());
+    let current = env!("CARGO_PKG_VERSION");
+    if policy.scanner_version != current {
+        return Err(format!(
+            "scanner version does not match policy pin (policy pins {}, running {current}); update scanner_version in the policy or rerun `smells init --force`",
+            policy.scanner_version
+        ));
     }
     Ok(())
 }
@@ -855,13 +859,46 @@ fn invalid_parameter(name: &str, value: u64) -> bool {
         || (name == "minimum_tokens" && value < 4)
 }
 
+/// How one policy rule entry differs from the bundled rule contract, or `None`.
+fn rule_contract_drift(rule: &Rule, selected: &Selection) -> Option<String> {
+    if selected.version != rule.version {
+        return Some(format!(
+            "{} (policy v{}, scanner v{})",
+            rule.id, selected.version, rule.version
+        ));
+    }
+    if selected.parameters.keys().ne(rule.parameters.keys()) {
+        let keys = |names: Vec<&String>| {
+            names
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Some(format!(
+            "{} (policy parameters [{}], scanner parameters [{}])",
+            rule.id,
+            keys(selected.parameters.keys().collect()),
+            keys(rule.parameters.keys().collect())
+        ));
+    }
+    None
+}
+
 fn validate_rule_parameters(policy: &Policy, registry: &Registry) -> Result<(), String> {
+    let drift = registry
+        .rules
+        .iter()
+        .filter_map(|rule| rule_contract_drift(rule, &policy.rules[&rule.id]))
+        .collect::<Vec<_>>();
+    if !drift.is_empty() {
+        return Err(format!(
+            "rule version/parameter keys mismatch: {}; update those rule entries to the bundled contract (`smells rules`) or rerun `smells init --force` to start from the starter policy",
+            drift.join("; ")
+        ));
+    }
     for rule in &registry.rules {
         let selected = &policy.rules[&rule.id];
-        if selected.version != rule.version || selected.parameters.keys().ne(rule.parameters.keys())
-        {
-            return Err(format!("rule version/parameter keys mismatch: {}", rule.id));
-        }
         for (name, value) in &selected.parameters {
             if invalid_parameter(name, *value) {
                 return Err(format!("invalid parameter {}.{name}", rule.id));
@@ -1134,6 +1171,34 @@ mod tests {
     }
 
     #[test]
+    fn rule_contract_drift_names_every_drifted_rule_with_versions_and_keys() {
+        let mut value = rust_policy_value();
+        *value
+            .pointer_mut("/rules/rust.function_lines/version")
+            .unwrap() = json!(99);
+        let parameters = value
+            .pointer_mut("/rules/rust.function_arguments/parameters")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        let (name, number) = parameters
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .unwrap();
+        parameters.remove(&name);
+        parameters.insert("legacy_key".into(), number);
+        let error = policy_result(&value).unwrap_err();
+        assert!(
+            error.starts_with("rule version/parameter keys mismatch: ")
+                && error.contains(&format!("rust.function_arguments (policy parameters [legacy_key], scanner parameters [{name}])"))
+                && error.contains("rust.function_lines (policy v99, scanner v")
+                && error.ends_with("or rerun `smells init --force` to start from the starter policy"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn policy_header_scope_budgets_and_exclusions_reject_each_invalid_shape() {
         let invalid = |pointer: &str, replacement: Value| {
             let mut value = rust_policy_value();
@@ -1142,7 +1207,15 @@ mod tests {
         };
         assert!(invalid("/schema_version", json!(3)));
         assert!(invalid("/rule_pack", json!("python-v1")));
-        assert!(invalid("/scanner_version", json!("0.0.0")));
+        let mut stale = rust_policy_value();
+        *stale.pointer_mut("/scanner_version").unwrap() = json!("0.0.0");
+        let stale_err = policy_result(&stale).unwrap_err();
+        assert!(
+            stale_err.contains("policy pins 0.0.0")
+                && stale_err.contains(env!("CARGO_PKG_VERSION"))
+                && stale_err.contains("smells init --force"),
+            "{stale_err}"
+        );
         assert!(invalid("/scope", json!("authored_source")));
         assert!(invalid("/limits/maximum_files", json!(0)));
         assert!(invalid("/limits/maximum_pairs", json!(0)));

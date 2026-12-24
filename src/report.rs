@@ -1511,6 +1511,7 @@ mod tests {
             regressed_blockers: 0,
             legacy_within_envelope: 0,
             reference_review: 0,
+            reference_comparable_review: 0,
             legacy_review: 0,
             legacy_review_keys: std::collections::BTreeSet::new(),
             burndown_delta: -1,
