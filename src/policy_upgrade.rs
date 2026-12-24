@@ -523,6 +523,26 @@ mod tests {
     }
 
     #[test]
+    fn insertion_into_an_empty_rules_object_separates_entries_with_commas() {
+        let selection = |version| RawSelection {
+            version,
+            mode: Mode::Required,
+            parameters: BTreeMap::from([("limit".to_string(), 3)]),
+        };
+        let text = r#"{"rule_pack": "rust-v1", "scanner_version": "x", "rules": {}}"#;
+        let missing = [
+            ("a".to_string(), selection(1)),
+            ("b".to_string(), selection(2)),
+        ];
+        let upgraded = insert(text, &missing).unwrap();
+        let parsed: Value = serde_json::from_str(&upgraded).unwrap();
+        assert_eq!(parsed["rules"]["a"]["version"], 1);
+        assert_eq!(parsed["rules"]["b"]["version"], 2);
+        let one = insert(text, &missing[..1]).unwrap();
+        assert!(one.contains("\"rules\": {\n    \"a\": {"), "{one}");
+    }
+
+    #[test]
     fn a_policy_that_stays_invalid_is_not_upgraded() {
         let broken = with(COMPACT, "\"schema_version\": 2", "\"schema_version\": 1");
         let error = upgrade(&broken).unwrap_err();

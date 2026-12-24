@@ -1037,9 +1037,13 @@ mod tests {
         // overflows on the third list's first candidate, so the rest of that
         // list and all of the fourth are counted without being verified.
         let lists = vec![shared; 4];
-        match exact_jaccard_pairs(&lists, 4, 10_000, 1, |_, _| false) {
-            Err(error) => assert!(error.contains("needs 6 exact comparisons"), "{error}"),
-            Ok(_) => panic!("pair budget should fail closed"),
+        // A limit of 2 overflows on the third list's second candidate instead,
+        // so the remainder skips the candidates already counted.
+        for limit in [1, 2] {
+            match exact_jaccard_pairs(&lists, 4, 10_000, limit, |_, _| false) {
+                Err(error) => assert!(error.contains("needs 6 exact comparisons"), "{error}"),
+                Ok(_) => panic!("pair budget should fail closed"),
+            }
         }
         assert_eq!(
             exact_jaccard_pairs(&lists, 4, 10_000, 6, |_, _| false)
