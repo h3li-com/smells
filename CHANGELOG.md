@@ -4,6 +4,15 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- The pre-commit hook (`smells check --staged --base HEAD`, default output) skips the
+  scan when no staged change inside the policy's folder touches a file the scan reads:
+  a scanned source (inline `smells: ignore` markers live there), a captured manifest,
+  a migration artifact candidate, a symbolic link, or the policy itself. Docs, CI and
+  other config commits then pass instantly instead of re-scanning a large repository.
+  Any other form of `check` (`--format`, `--report`, `--coverage`, `--evidence`, a
+  base other than `HEAD`, or no `--base`) always scans, and the staged policy is still
+  loaded and validated, so a missing, unstaged, drifted or invalid policy keeps
+  failing. A skip prints why and replaces the Finding Log with that note.
 - **Compatibility:** `divergent_change` and `shotgun_surgery` move from version 2 to
   version 3 in all three rule packs (`rust.`, `python.`, `typescript.`). The history
   window now holds the latest 200 commits that change a scanned source file; commits

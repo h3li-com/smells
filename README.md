@@ -115,7 +115,7 @@ repos:
         pass_filenames: false
 ```
 
-Node projects can use `npx --no-install smells check --staged --base HEAD`; Rust projects can call `smells check --staged --base HEAD` directly. A commit that adds a new `smells: ignore` blocks by default so every suppression gets reviewed (commit with `--no-verify` once approved).
+Node projects can use `npx --no-install smells check --staged --base HEAD`; Rust projects can call `smells check --staged --base HEAD` directly. Commits that stage nothing the scan reads (no scanned source, manifest, migration file, symbolic link, or policy change, such as docs or CI edits) skip the scan and pass instantly; every other commit is fully scanned. A commit that adds a new `smells: ignore` blocks by default so every suppression gets reviewed (commit with `--no-verify` once approved).
 
 ### CI
 

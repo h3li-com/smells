@@ -1558,6 +1558,73 @@ pub(crate) fn git_ref_for_staged(
     )
 }
 
+/// Staged changes against `HEAD` that a staged scan of `policy_path` could not see.
+///
+/// Returns `Some(count)` when every staged change (inside the policy's folder) is a
+/// path the scan never reads, so the staged snapshot and `HEAD` give the scan the
+/// same input and a `--base HEAD` ratchet can find nothing new. Returns `None` as
+/// soon as one change touches a scanned source (inline ignores live there), a
+/// captured manifest, a migration artifact candidate, a symbolic link, or the
+/// policy itself. The staged policy is still loaded and validated first, so a
+/// missing, unstaged, drifted or invalid policy keeps failing the hook.
+pub(crate) fn staged_changes_outside_scan(
+    policy_path: &Path,
+    selection: &SelectionOptions,
+) -> Result<Option<usize>, String> {
+    let (scope, policy_name) = staged_scope(policy_path)?;
+    let root = staged_root_for(&scope)?;
+    let entries = parse_index(&git(&root, &["ls-files", "--stage", "-z"])?)?;
+    let (_, registry, policy) = staged_policy(&root, &entries, policy_name, selection)?;
+    let raw = git(
+        &root,
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--relative",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    let changes = parse_raw_diff(&raw)?;
+    let relevant = changes.iter().any(|(old_mode, new_mode, name)| {
+        name == policy_name
+            || old_mode == "120000"
+            || new_mode == "120000"
+            || scanned_path(Path::new(name), &registry, &policy)
+    });
+    Ok((!relevant).then_some(changes.len()))
+}
+
+/// Whether a staged scan reads `path` as a source, manifest or migration artifact.
+fn scanned_path(path: &Path, registry: &Registry, policy: &Policy) -> bool {
+    !excluded(path, policy)
+        && (source_file(path, &registry.language)
+            || captured_manifest(path, registry)
+            || migration_artifact_candidate(path, registry))
+}
+
+/// `(old mode, new mode, path)` for each record of `git diff --raw -z`.
+fn parse_raw_diff(raw: &[u8]) -> Result<Vec<(String, String, String)>, String> {
+    let malformed = || "malformed staged diff".to_string();
+    let mut fields = raw
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    let mut changes = Vec::new();
+    while let Some(header) = fields.next() {
+        let header = std::str::from_utf8(header).map_err(|_| malformed())?;
+        let path = fields.next().ok_or_else(malformed)?;
+        let path = std::str::from_utf8(path).map_err(|_| malformed())?;
+        let mut modes = header.strip_prefix(':').ok_or_else(malformed)?.split(' ');
+        let old_mode = modes.next().ok_or_else(malformed)?;
+        let new_mode = modes.next().ok_or_else(malformed)?;
+        changes.push((old_mode.to_string(), new_mode.to_string(), path.to_string()));
+    }
+    Ok(changes)
+}
+
 pub(crate) fn git_ref_for_working_tree(
     source: &Path,
     reference_ref: &str,
@@ -1597,6 +1664,33 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::fmt::Write as _;
+
+    #[test]
+    fn raw_staged_diff_records_parse_and_reject_malformed_input() {
+        let raw = b":100644 100644 aaa bbb M\0src/lib.rs\0:000000 120000 000 ccc A\0link\0";
+        assert_eq!(
+            parse_raw_diff(raw).unwrap(),
+            vec![
+                ("100644".into(), "100644".into(), "src/lib.rs".into()),
+                ("000000".into(), "120000".into(), "link".into()),
+            ]
+        );
+        assert!(parse_raw_diff(b"").unwrap().is_empty());
+        for malformed in [
+            &b":100644 100644 aaa bbb M"[..],
+            b"100644 100644 aaa bbb M\0path\0",
+            b":100644\0path\0",
+            b":\0path\0",
+            b":100644 100644 a b M\0\xff\0",
+            b"\xff\0path\0",
+        ] {
+            assert_eq!(
+                parse_raw_diff(malformed).unwrap_err(),
+                "malformed staged diff",
+                "{malformed:?}"
+            );
+        }
+    }
 
     #[test]
     fn non_utf8_source_error_names_the_file_and_the_exclusion_key() {
