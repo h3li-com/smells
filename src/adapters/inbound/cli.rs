@@ -89,6 +89,8 @@ Scan source code against quality-policy.json.
     and prints a concise human verdict summary to stdout.
   - With --base REF (or --staged --base HEAD), ratchets against the base commit so only new
     or worsened blocking smells fail the check while legacy debt stays non-blocking.
+  - The hook form, --staged --base HEAD with the default output, skips the scan when no
+    staged change touches a scanned source, manifest, migration file, link, or the policy.
   - Without --coverage (on --path without --base), auto-discovers lcov.info, coverage/lcov.info,
     or target/llvm-cov/lcov.info, and at a terminal offers to run the project's coverage tool.
 
@@ -1046,6 +1048,9 @@ fn attach_burn_rate(options: &CheckOptions, report: &mut report::Report) {
 
 fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
     metrics::reset();
+    if skip_hook_scan(options)? {
+        return Ok(0);
+    }
     let target = match options.source.as_deref() {
         Some(source) => ScanTarget::WorkingTree(source),
         None => ScanTarget::Staged,
@@ -1063,6 +1068,47 @@ fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
     attach_burn_rate(options, &mut report);
     metrics::write(emit_report(&report, options)?)?;
     Ok(report.exit())
+}
+
+/// Reports and records a skipped hook scan; `true` when the scan was skipped.
+fn skip_hook_scan(options: &CheckOptions) -> Result<bool, String> {
+    let Some(changes) = skippable_hook_commit(options)? else {
+        return Ok(false);
+    };
+    let line = hook_skip_line(changes);
+    // Replace the previous Finding Log so it never shows an older scan as this one.
+    if let Some(path) = options.log_path.as_deref() {
+        fs::write(path, format!("{line}\n"))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    println!("{line}");
+    Ok(true)
+}
+
+/// The number of staged changes when the pre-commit gate can skip the scan.
+///
+/// Only the hook's own form, `check --staged --base HEAD` with the default output and
+/// no coverage, evidence or report file, may skip; anything else always scans.
+/// It skips only when no staged change touches a file the scan reads, so the
+/// `HEAD` ratchet has nothing new to compare (see `input::staged_changes_outside_scan`).
+fn skippable_hook_commit(options: &CheckOptions) -> Result<Option<usize>, String> {
+    let hook_form = options.source.is_none()
+        && options.base_ref.as_deref() == Some("HEAD")
+        && options.coverage_path.is_none()
+        && options.evidence_path.is_none()
+        && options.report_path.is_none()
+        && options.format.is_none();
+    if !hook_form {
+        return Ok(None);
+    }
+    crate::input::staged_changes_outside_scan(&options.policy_path, &options.selection)
+}
+
+fn hook_skip_line(changes: usize) -> String {
+    format!(
+        "✓ smells: scan skipped: none of the {changes} staged change(s) touch a scanned source, \
+         manifest, migration file, link or the policy, so nothing new can be found against HEAD"
+    )
 }
 
 /// Uses `--coverage`, else finds or offers coverage for a plain working-tree scan. Staged

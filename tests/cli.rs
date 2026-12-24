@@ -5023,3 +5023,121 @@ fn policy_upgrade_rejects_bad_flags_and_unreadable_policies() {
         assert!(stderr.contains(message), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn hook_skips_only_commits_that_touch_nothing_the_scan_reads() {
+    let workspace = Workspace::new("pub fn kept() -> u8 { 1 }\n");
+    workspace.source(
+        "Cargo.toml",
+        "[package]\nname = \"skip\"\nversion = \"0.1.0\"\n",
+    );
+    init_git_repo(&workspace.path);
+    git_stage_and_commit(&workspace.path, "adopt smells");
+    let hook = || workspace.command(&["check", "--staged", "--base", "HEAD"]);
+    let skipped =
+        |output: &Output| String::from_utf8_lossy(&output.stdout).contains("scan skipped");
+
+    // Docs and CI only: the scan reads none of it, so the hook skips and passes.
+    workspace.source("README.md", "# notes\n");
+    workspace.source(".github/workflows/ci.yml", "on: push\n");
+    workspace.git(&["add", "-A"]);
+    let docs = hook();
+    assert_eq!(docs.status.code(), Some(0), "{docs:?}");
+    assert!(skipped(&docs), "{docs:?}");
+    assert!(
+        String::from_utf8_lossy(&docs.stdout).contains("none of the 2 staged change(s)"),
+        "{docs:?}"
+    );
+    let log = fs::read_to_string(workspace.path.join("smells-findings.log")).unwrap();
+    assert!(
+        log.contains("scan skipped"),
+        "a skip replaces the old Finding Log: {log}"
+    );
+
+    // Any other form of check still scans, even with the same staged changes.
+    let json = workspace.command(&["check", "--staged", "--base", "HEAD", "--format", "json"]);
+    assert!(!skipped(&json), "{json:?}");
+    let unratcheted = workspace.command(&["check", "--staged"]);
+    assert!(!skipped(&unratcheted), "{unratcheted:?}");
+
+    // A source change alongside docs is scanned and a new blocker fails the commit.
+    workspace.source(
+        "src/lib.rs",
+        "pub fn kept(x1:u8,x2:u8,x3:u8,x4:u8,x5:u8,x6:u8,x7:u8,x8:u8)->u8{x1+x2+x3+x4+x5+x6+x7+x8}\n",
+    );
+    workspace.git(&["add", "-A"]);
+    let source = hook();
+    assert!(!skipped(&source), "{source:?}");
+    assert_eq!(source.status.code(), Some(1), "{source:?}");
+    workspace.git(&["reset", "-q", "--", "src/lib.rs"]);
+    workspace.git(&["checkout", "-q", "--", "src/lib.rs"]);
+
+    // Policy, manifest and symbolic link changes are read by the scan: no skip.
+    workspace.modify("/rules/rust.function_lines/parameters/maximum", json!(50));
+    workspace.git(&["add", "-A"]);
+    assert!(!skipped(&hook()), "policy change skipped");
+    workspace.git(&["commit", "-q", "-m", "policy"]);
+    workspace.source(
+        "Cargo.toml",
+        "[package]\nname = \"skip\"\nversion = \"0.2.0\"\n",
+    );
+    workspace.git(&["add", "-A"]);
+    assert!(!skipped(&hook()), "manifest change skipped");
+    workspace.git(&["commit", "-q", "-m", "manifest"]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("src", workspace.path.join("linked")).unwrap();
+        workspace.git(&["add", "-A"]);
+        assert!(!skipped(&hook()), "symbolic link change skipped");
+        workspace.git(&["commit", "-q", "-m", "link"]);
+    }
+
+    // A committed policy that no longer validates keeps failing docs-only commits.
+    workspace.modify("/rules/rust.divergent_change/version", json!(1));
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "-q", "-m", "drifted policy"]);
+    workspace.source("README.md", "# more notes\n");
+    workspace.git(&["add", "-A"]);
+    let drifted = hook();
+    assert_eq!(drifted.status.code(), Some(2), "{drifted:?}");
+    assert!(!skipped(&drifted), "{drifted:?}");
+}
+
+#[test]
+fn subproject_hook_skips_changes_outside_its_folder_but_scans_its_own_sources() {
+    let workspace = Workspace::new("pub fn root() {}\n");
+    fs::create_dir_all(workspace.path.join("api")).unwrap();
+    fs::copy(
+        workspace.path.join("quality-policy.json"),
+        workspace.path.join("api/quality-policy.json"),
+    )
+    .unwrap();
+    workspace.source("api/src/lib.rs", "pub fn api() -> u8 { 1 }\n");
+    init_git_repo(&workspace.path);
+    git_stage_and_commit(&workspace.path, "adopt");
+    let hook = || {
+        workspace.command(&[
+            "check",
+            "--staged",
+            "--policy",
+            "api/quality-policy.json",
+            "--base",
+            "HEAD",
+        ])
+    };
+    workspace.source("src/lib.rs", "pub fn root() {}\npub fn more() {}\n");
+    workspace.git(&["add", "-A"]);
+    let outside = hook();
+    assert_eq!(outside.status.code(), Some(0), "{outside:?}");
+    assert!(
+        String::from_utf8_lossy(&outside.stdout).contains("scan skipped"),
+        "a source outside api/ is not this policy's scope: {outside:?}"
+    );
+    workspace.source("api/src/lib.rs", "pub fn api() -> u8 { 2 }\n");
+    workspace.git(&["add", "-A"]);
+    let inside = hook();
+    assert!(
+        !String::from_utf8_lossy(&inside.stdout).contains("scan skipped"),
+        "{inside:?}"
+    );
+}
