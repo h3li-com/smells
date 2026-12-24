@@ -77,7 +77,7 @@ Start at the Issue Index, then read every referenced detail.
 
 - Terminal output gives a plain-English verdict, lifetime repo-maturation burn rate (backed by an uncommitted local ledger in `.git/smells/burn-rate.jsonl`, read-only telemetry that never weakens gating), and names the smell, symbol, and limit on each blocker.
 - `smells-findings.log` remains a complete, lossless log for coding agents—including a structured `Burn rate | ...` header line alongside raw evidence, contracts, source excerpts, and ignore guidance.
-- Leave off `--base` to check the whole repository. `smells init` adds `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore` automatically.
+- Leave off `--base` to check the whole repository. Without `--base`, `smells check` exits 1 on every blocking finding, including old ones; `smells doctor` reports the same findings but exits 0 because it is a health report, not the gate, and its next steps say so. `smells init` adds `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore` automatically.
 
 ## How blocking works
 
@@ -170,6 +170,7 @@ Not supported yet: Java, Kotlin, JavaScript, and JSX. `smells` complements your 
 | `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder) |
 | `smells check --staged --base HEAD` | Scan staged files before committing |
 | `smells policy show` | Show active rules and thresholds in your policy |
+| `smells policy upgrade` | Move your policy to this scanner's rule contracts, keeping your modes and parameter values (`--dry-run` previews) |
 | `smells contracts validate` | Validate your policy file |
 | `smells rules` | List every rule in a language pack |
 

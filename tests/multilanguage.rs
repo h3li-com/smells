@@ -225,11 +225,10 @@ fn selection(rule: &str, mode: &str, parameters: Value) -> Value {
         "rust.unused_code" => 3,
         _ if rule.ends_with(".foreign_accesses") || rule.ends_with(".navigation_chains") => 3,
         _ if rule.ends_with(".function_crap") => 3,
+        _ if rule.ends_with(".divergent_change") || rule.ends_with(".shotgun_surgery") => 3,
         _ if [
             ".data_clumps",
             ".dependency_contract",
-            ".divergent_change",
-            ".shotgun_surgery",
             ".port_conformance",
             ".library_capabilities",
             ".nominal_slot_contract",
@@ -3811,7 +3810,7 @@ fn alternative_interface_budget_error_reports_the_exact_boundary() {
         assert_eq!(
             report(&output)["errors"],
             json!([format!(
-                "rule {language}.alternative_interfaces: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
+                "rule {language}.alternative_interfaces: maximum_pairs budget exceeded: this scan needs 3 exact comparisons; policy limit is 1; set `limits.maximum_pairs` to at least 3 in the policy file or scan a narrower --path"
             )])
         );
     }
@@ -4774,7 +4773,7 @@ fn duplicate_budget_still_fails_closed_for_too_many_exact_candidates() {
             .iter()
             .any(|error| {
                 error
-                    == "rule python.duplicate_functions: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
+                    == "rule python.duplicate_functions: maximum_pairs budget exceeded: this scan needs 3 exact comparisons; policy limit is 1; set `limits.maximum_pairs` to at least 3 in the policy file or scan a narrower --path"
             })
     );
 }
@@ -4887,7 +4886,7 @@ fn duplicate_pair_budget_fails_closed_identically_across_all_language_packs() {
         assert_eq!(
             report(&output)["errors"],
             json!([format!(
-                "rule {language}.duplicate_functions: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
+                "rule {language}.duplicate_functions: maximum_pairs budget exceeded: this scan needs 3 exact comparisons; policy limit is 1; set `limits.maximum_pairs` to at least 3 in the policy file or scan a narrower --path"
             )]),
             "{language} did not explain the same exact-comparison boundary"
         );
@@ -4925,7 +4924,7 @@ fn incomplete_duplicate_rule_does_not_misreport_its_suppression_as_unused() {
         assert_eq!(output.status.code(), Some(2), "{language}");
         let data = report(&output);
         let expected_error = format!(
-            "rule {language}.duplicate_functions: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
+            "rule {language}.duplicate_functions: maximum_pairs budget exceeded: this scan needs 3 exact comparisons; policy limit is 1; set `limits.maximum_pairs` to at least 3 in the policy file or scan a narrower --path"
         );
         assert_eq!(
             data["errors"],

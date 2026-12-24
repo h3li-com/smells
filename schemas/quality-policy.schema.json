@@ -28,11 +28,11 @@
         "rust.unused_code": {"$ref":"#/$defs/selection_v3"},
         "rust.dependency_contract": {"$ref":"#/$defs/selection_v2"},
         "rust.alternative_interfaces": {"$ref":"#/$defs/selection_v2"},
-        "rust.divergent_change": {"$ref":"#/$defs/selection_v2"},
+        "rust.divergent_change": {"$ref":"#/$defs/selection_v3"},
         "rust.library_capabilities": {"$ref":"#/$defs/selection_v2"},
         "rust.nominal_slot_contract": {"$ref":"#/$defs/selection_v2"},
         "rust.port_conformance": {"$ref":"#/$defs/selection_v2"},
-        "rust.shotgun_surgery": {"$ref":"#/$defs/selection_v2"},
+        "rust.shotgun_surgery": {"$ref":"#/$defs/selection_v3"},
         "rust.function_crap": {"$ref":"#/$defs/selection_v3"}
       },
       "additionalProperties": {"$ref":"#/$defs/selection"}

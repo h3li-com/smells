@@ -15,13 +15,12 @@ use std::{
 /// Rust attributes that only suppress lints.
 const SUPPRESSION_ATTRIBUTES: &[&str] = &["#[allow(", "#[expect(", "#![allow(", "#![expect("];
 
-/// The `(commit, path)` changes in the history window that only edit
+/// The `(commit, path)` changes among the window's `commits` that only edit
 /// suppressions, a version string, or move the file unchanged. Missing objects are never fetched: in a partial clone, or when
 /// Git fails, no change is discounted and every changed file still counts.
 pub(super) fn suppression_only_edits(
     root: &Path,
-    revision: Option<&str>,
-    limit: &str,
+    commits: &[&str],
     files: &BTreeMap<String, String>,
 ) -> BTreeSet<(String, String)> {
     let mut args = vec![
@@ -40,12 +39,9 @@ pub(super) fn suppression_only_edits(
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--relative",
-        "-n",
-        limit,
+        "--no-walk=unsorted",
     ];
-    if let Some(commit) = revision {
-        args.push(commit);
-    }
+    args.extend(commits);
     args.extend(["--", "."]);
     let child = Command::new("git")
         .arg("--no-replace-objects")

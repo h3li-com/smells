@@ -117,7 +117,7 @@ fn reference_jaccard_pairs(
             }
             comparisons += 1;
             if comparisons > maximum_pairs {
-                return Err(pair_budget_error(comparisons, maximum_pairs));
+                continue;
             }
             let left_counts = &fingerprints[left];
             let right_counts = &fingerprints[right];
@@ -139,16 +139,18 @@ fn reference_jaccard_pairs(
             }
         }
     }
+    if comparisons > maximum_pairs {
+        return Err(pair_budget_error(comparisons, maximum_pairs));
+    }
     Ok(matches)
 }
 
-/// Tells the developer how to finish an incomplete scan without guessing.
-const PAIR_BUDGET_HINT: &str =
-    "raise `limits.maximum_pairs` in the policy file or scan a narrower --path";
-
-fn pair_budget_error(charged: usize, maximum_pairs: usize) -> String {
+/// Reports the exact budget the scan needs, so the developer can finish an
+/// incomplete scan without guessing. `needed` counts every candidate pair the
+/// join would verify; pairs past the limit are counted but never verified.
+fn pair_budget_error(needed: usize, maximum_pairs: usize) -> String {
     format!(
-        "maximum_pairs budget exceeded: charged {charged} exact comparisons; policy limit is {maximum_pairs}; {PAIR_BUDGET_HINT}"
+        "maximum_pairs budget exceeded: this scan needs {needed} exact comparisons; policy limit is {maximum_pairs}; set `limits.maximum_pairs` to at least {needed} in the policy file or scan a narrower --path"
     )
 }
 
@@ -465,14 +467,15 @@ impl JoinState {
         fingerprints: &[Fingerprint],
         similarity: u64,
         maximum_pairs: usize,
-    ) -> Result<(), String> {
+    ) -> bool {
         self.candidates.touched.sort_unstable();
         for index in 0..self.candidates.touched.len() {
             let left = self.candidates.touched[index];
             self.comparisons += 1;
             metrics::add(Counter::ExactComparisons, 1);
             if self.comparisons > maximum_pairs {
-                return Err(pair_budget_error(self.comparisons, maximum_pairs));
+                self.comparisons += self.candidates.touched.len() - index - 1;
+                return false;
             }
             if let Some((intersection, union)) =
                 exact_similarity(&fingerprints[left], &fingerprints[right], similarity)
@@ -486,7 +489,7 @@ impl JoinState {
                 });
             }
         }
-        Ok(())
+        true
     }
 
     fn index_record(&mut self, right: usize, ordered: &[Vec<usize>], similarity: u64) {
@@ -531,12 +534,22 @@ pub(crate) fn exact_jaccard_pairs(
     );
 
     let mut join = JoinState::new(ordered.len(), feature_count);
+    let mut within_budget = true;
     for right in eligible {
         join.begin_record();
         join.collect_candidates(right, &ordered, similarity, &overlaps);
-        join.record_filter_metrics();
-        join.verify_candidates(right, &fingerprints, similarity, maximum_pairs)?;
+        if within_budget {
+            join.record_filter_metrics();
+            within_budget = join.verify_candidates(right, &fingerprints, similarity, maximum_pairs);
+        } else {
+            // Over budget: keep counting candidates (cheap) so the error can
+            // name the exact limit, but never verify them.
+            join.comparisons += join.candidates.touched.len();
+        }
         join.index_record(right, &ordered, similarity);
+    }
+    if !within_budget {
+        return Err(pair_budget_error(join.comparisons, maximum_pairs));
     }
     Ok(join.matches)
 }
@@ -987,10 +1000,24 @@ mod tests {
         match exact_jaccard_pairs(&lists, 4, 10_000, 1, |_, _| false) {
             Err(error) => assert_eq!(
                 error,
-                "maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
+                "maximum_pairs budget exceeded: this scan needs 3 exact comparisons; policy limit is 1; set `limits.maximum_pairs` to at least 3 in the policy file or scan a narrower --path"
             ),
             Ok(_) => panic!("pair budget should fail closed"),
         }
+        assert!(exact_jaccard_pairs(&lists, 4, 10_000, 2, |_, _| false).is_err());
+        assert_eq!(
+            exact_jaccard_pairs(&lists, 4, 10_000, 3, |_, _| false)
+                .unwrap()
+                .len(),
+            3,
+            "the reported need is exactly enough to finish the scan"
+        );
+        with_reference_join(
+            || match exact_jaccard_pairs(&lists, 4, 10_000, 1, |_, _| false) {
+                Err(error) => assert!(error.contains("needs 3 exact comparisons"), "{error}"),
+                Ok(_) => panic!("reference join should fail closed"),
+            },
+        );
         let pairs = exact_jaccard_pairs(&lists[..2], 4, 10_000, 1, |_, _| false).unwrap();
         assert_eq!(
             pairs

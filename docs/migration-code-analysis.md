@@ -78,7 +78,7 @@ drop excluded paths before corpus construction
 
 Therefore excluding `versions` does not merely suppress `function_lines`. It removes
 matching files from every rule, Implementation ownership, source counts, snapshot
-digests, and the paths used for bounded 200-commit history. It can also remove an
+digests, and the paths used for the bounded history window (the latest 200 source-changing commits). It can also remove an
 unrelated `versions` directory anywhere in the repository.
 
 The current policy cannot narrow that exclusion to one anchored path or one rule.

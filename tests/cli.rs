@@ -2723,7 +2723,7 @@ fn rust_duplicate_budget_still_fails_closed_for_too_many_exact_candidates() {
             .iter()
             .any(|error| {
                 error
-                    == "rule rust.duplicate_functions: maximum_pairs budget exceeded: charged 2 exact comparisons; policy limit is 1; raise `limits.maximum_pairs` in the policy file or scan a narrower --path"
+                    == "rule rust.duplicate_functions: maximum_pairs budget exceeded: this scan needs 3 exact comparisons; policy limit is 1; set `limits.maximum_pairs` to at least 3 in the policy file or scan a narrower --path"
             })
     );
 }
@@ -4956,4 +4956,70 @@ fn subproject_staged_scan_reads_only_the_policy_folder_like_check_path() {
     assert_eq!(regress.status.code(), Some(1), "{regress_text}");
     assert!(regress_text.contains("Blocked: 1 new"), "{regress_text}");
     assert!(regress_text.contains("legacy: 0 |"), "{regress_text}");
+}
+
+#[test]
+fn policy_upgrade_reports_writes_and_then_finds_nothing_to_change() {
+    let workspace = Workspace::new("pub fn kept() {}\n");
+    workspace.modify("/rules/rust.divergent_change/version", json!(2));
+    workspace.modify("/rules/rust.divergent_change/mode", json!("report"));
+    let drifted = fs::read_to_string(workspace.path.join("quality-policy.json")).unwrap();
+
+    let preview = workspace.command(&["policy", "upgrade", "--dry-run", "--path", "."]);
+    let shown = String::from_utf8_lossy(&preview.stdout);
+    assert_eq!(preview.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("Would upgrade"), "{shown}");
+    assert!(shown.contains("rust.divergent_change: v2 -> v3"), "{shown}");
+    assert_eq!(
+        fs::read_to_string(workspace.path.join("quality-policy.json")).unwrap(),
+        drifted,
+        "--dry-run must not write"
+    );
+
+    let written = workspace.command(&["policy", "upgrade", "--policy", "quality-policy.json"]);
+    let shown = String::from_utf8_lossy(&written.stdout);
+    assert_eq!(written.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("Upgraded"), "{shown}");
+    let policy: Value =
+        serde_json::from_slice(&fs::read(workspace.path.join("quality-policy.json")).unwrap())
+            .unwrap();
+    assert_eq!(policy["rules"]["rust.divergent_change"]["version"], 3);
+    assert_eq!(
+        policy["rules"]["rust.divergent_change"]["mode"], "report",
+        "the team's mode is kept"
+    );
+
+    let again = workspace.command(&["policy", "upgrade"]);
+    let shown = String::from_utf8_lossy(&again.stdout);
+    assert_eq!(again.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("already matches"), "{shown}");
+}
+
+#[test]
+fn policy_upgrade_rejects_bad_flags_and_unreadable_policies() {
+    let workspace = Workspace::new("pub fn kept() {}\n");
+    for (args, message) in [
+        (
+            &["policy", "upgrade", "--dry-run", "--dry-run"][..],
+            "repeated or invalid option: --dry-run",
+        ),
+        (
+            &["policy", "upgrade", "--policy"][..],
+            "missing value for --policy",
+        ),
+        (
+            &["policy", "upgrade", "--path", ".", "--path", "."][..],
+            "--path",
+        ),
+        (&["policy", "upgrade", "--bogus", "x"][..], "--bogus"),
+        (
+            &["policy", "upgrade", "--policy", "missing.json"][..],
+            "missing.json",
+        ),
+    ] {
+        let output = workspace.command(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
 }

@@ -6,15 +6,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{self, BufRead, BufReader},
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 mod suppression_edits;
 
 use suppression_edits::suppression_only_edits;
 
-/// Maximum number of commits captured for history-dependent rules.
+/// Number of most recent commits that change scanned source files captured
+/// for history-dependent rules. Commits that change no scanned file do not count.
 pub(crate) const HISTORY_WINDOW: usize = 200;
 
 type CapturedMigrationArtifacts = (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>);
@@ -585,7 +587,6 @@ fn captured_history_at(
     let Some(shallow) = shallow_repository(root) else {
         return History::default();
     };
-    let limit = HISTORY_WINDOW.to_string();
     let mut args = vec![
         "-c",
         "core.quotepath=false",
@@ -594,33 +595,101 @@ fn captured_history_at(
         "--name-only",
         "--no-renames",
         "--relative",
-        "-n",
-        &limit,
     ];
     if let Some(commit) = revision {
         args.push(commit);
     }
     args.extend(["--", "."]);
-    let output = Command::new("git")
-        .arg("--no-replace-objects")
-        .args(&args)
-        .current_dir(root)
-        .output();
-    let Ok(output) = output else {
+    let Some(window) = source_window(root, &args, files) else {
         return History::default();
     };
-    if !output.status.success() {
-        return History::default();
-    }
-    let Ok(log) = String::from_utf8(output.stdout) else {
-        return History::default();
-    };
-    let mut history = parse_history_log(&log, files, shallow);
+    let mut history = parse_history_log(&window.log, files, shallow, window.exhausted);
     if !history.commits.is_empty() {
-        let suppression_only = suppression_only_edits(root, revision, &limit, files);
+        let ids = history
+            .commits
+            .iter()
+            .map(|commit| commit.id.as_str())
+            .collect::<Vec<_>>();
+        let suppression_only = suppression_only_edits(root, &ids, files);
         without_suppression_edits(&mut history, &suppression_only);
     }
     history
+}
+
+/// The part of a streamed `git log --name-only` that holds the window.
+struct SourceWindow {
+    log: String,
+    /// Git ran out of commits before the window filled.
+    exhausted: bool,
+}
+
+/// Streams the log and stops once [`HISTORY_WINDOW`] commits change a scanned
+/// file. Commits that change no scanned file (docs, CI, lockfiles, excluded
+/// folders) never use a slot, so committing them leaves the window as it was.
+/// `None` means Git failed or printed non-UTF-8, which callers treat as
+/// unavailable history.
+fn source_window(
+    root: &Path,
+    args: &[&str],
+    files: &BTreeMap<String, String>,
+) -> Option<SourceWindow> {
+    let mut child = Command::new("git")
+        .arg("--no-replace-objects")
+        .args(args)
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let read = read_source_window(BufReader::new(child.stdout.take()?), files);
+    match read {
+        Ok(window) if !window.exhausted => {
+            // The window is full: the rest of the history is not needed.
+            let _ = child.kill();
+            let _ = child.wait();
+            Some(window)
+        }
+        Ok(window) => child
+            .wait()
+            .ok()
+            .filter(std::process::ExitStatus::success)
+            .map(|_| window),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+fn read_source_window(
+    reader: impl BufRead,
+    files: &BTreeMap<String, String>,
+) -> io::Result<SourceWindow> {
+    let mut log = String::new();
+    let mut filled = 0;
+    let mut touches = false;
+    for line in reader.lines() {
+        let line = line?;
+        if line.starts_with('\u{1e}') {
+            filled += usize::from(touches);
+            if filled == HISTORY_WINDOW {
+                return Ok(SourceWindow {
+                    log,
+                    exhausted: false,
+                });
+            }
+            touches = false;
+        } else if files.contains_key(line.trim()) {
+            touches = true;
+        }
+        log.push_str(&line);
+        log.push('\n');
+    }
+    Ok(SourceWindow {
+        log,
+        exhausted: true,
+    })
 }
 
 /// Drops file changes that only edit suppressions, and commits left with none.
@@ -633,18 +702,16 @@ fn without_suppression_edits(history: &mut History, suppression_only: &BTreeSet<
     history.commits.retain(|commit| !commit.files.is_empty());
 }
 
-fn parse_history_log(log: &str, files: &BTreeMap<String, String>, shallow: bool) -> History {
+fn parse_history_log(
+    log: &str,
+    files: &BTreeMap<String, String>,
+    shallow: bool,
+    exhausted: bool,
+) -> History {
     let blocks = log
         .split('\u{1e}')
         .filter(|block| !block.trim().is_empty())
         .collect::<Vec<_>>();
-    if shallow_window_truncated(shallow, blocks.len()) {
-        return History {
-            available: false,
-            shallow: true,
-            commits: Vec::new(),
-        };
-    }
     let mut commits = Vec::new();
     for block in blocks {
         let mut lines = block.lines().filter(|line| !line.trim().is_empty());
@@ -676,6 +743,13 @@ fn parse_history_log(log: &str, files: &BTreeMap<String, String>, shallow: bool)
             });
         }
     }
+    if shallow_window_truncated(shallow, exhausted, commits.len()) {
+        return History {
+            available: false,
+            shallow: true,
+            commits: Vec::new(),
+        };
+    }
     History {
         available: true,
         shallow: false,
@@ -702,10 +776,11 @@ fn shallow_repository(root: &Path) -> Option<bool> {
     }
 }
 
-/// A shallow boundary only truncates the bounded window when Git returned
-/// fewer commits than requested; a full window is complete regardless of depth.
-fn shallow_window_truncated(shallow: bool, logged: usize) -> bool {
-    shallow && logged < HISTORY_WINDOW
+/// A shallow boundary only truncates the window when Git ran out of commits
+/// before [`HISTORY_WINDOW`] of them changed scanned sources; a full window is
+/// complete regardless of depth.
+fn shallow_window_truncated(shallow: bool, exhausted: bool, source_commits: usize) -> bool {
+    shallow && exhausted && source_commits < HISTORY_WINDOW
 }
 
 pub(crate) fn working_tree(
@@ -1521,6 +1596,7 @@ pub(crate) fn git_ref_for_working_tree_with_policy_text(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn non_utf8_source_error_names_the_file_and_the_exclusion_key() {
@@ -1576,11 +1652,12 @@ mod tests {
     }
 
     #[test]
-    fn shallow_boundary_only_truncates_a_partial_history_window() {
-        assert!(shallow_window_truncated(true, 0));
-        assert!(shallow_window_truncated(true, HISTORY_WINDOW - 1));
-        assert!(!shallow_window_truncated(true, HISTORY_WINDOW));
-        assert!(!shallow_window_truncated(false, 0));
+    fn shallow_boundary_only_truncates_a_window_git_could_not_fill() {
+        assert!(shallow_window_truncated(true, true, 0));
+        assert!(shallow_window_truncated(true, true, HISTORY_WINDOW - 1));
+        assert!(!shallow_window_truncated(true, true, HISTORY_WINDOW));
+        assert!(!shallow_window_truncated(true, false, 0));
+        assert!(!shallow_window_truncated(false, true, 0));
     }
 
     struct TempRepository(PathBuf);
@@ -1649,6 +1726,48 @@ mod tests {
     }
 
     #[test]
+    fn source_window_skips_commits_that_change_no_scanned_file() {
+        let files = BTreeMap::from([("src/a.rs".to_string(), String::new())]);
+        // Newest first: every other commit only touches docs or unscanned files.
+        let log = (0..HISTORY_WINDOW * 2 + 10).fold(String::new(), |mut log, index| {
+            let path = if index % 2 == 0 {
+                "src/a.rs"
+            } else {
+                "README.md"
+            };
+            let _ = write!(log, "\u{1e}c{index} p{index}\u{1f}subject\n\n{path}\n");
+            log
+        });
+        let window = read_source_window(log.as_bytes(), &files).unwrap();
+        assert!(!window.exhausted);
+        let history = parse_history_log(&window.log, &files, true, window.exhausted);
+        assert!(history.available);
+        assert_eq!(history.commits.len(), HISTORY_WINDOW);
+        assert_eq!(history.commits[0].id, "c0");
+        assert_eq!(
+            history.commits.last().unwrap().id,
+            format!("c{}", (HISTORY_WINDOW - 1) * 2)
+        );
+
+        // A doc-only commit on top leaves the same window.
+        let with_doc = format!("\u{1e}doc p\u{1f}docs\n\nREADME.md\n{log}");
+        let after = read_source_window(with_doc.as_bytes(), &files).unwrap();
+        let after = parse_history_log(&after.log, &files, true, after.exhausted);
+        let ids = |history: &History| {
+            history
+                .commits
+                .iter()
+                .map(|commit| commit.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&after), ids(&history));
+
+        let short = read_source_window("\u{1e}c0\u{1f}s\n\nsrc/a.rs\n".as_bytes(), &files).unwrap();
+        assert!(short.exhausted);
+        assert!(read_source_window([0xff_u8, b'\n'].as_slice(), &files).is_err());
+    }
+
+    #[test]
     fn history_drops_commits_that_only_edit_suppressions() {
         let repository = TempRepository::new();
         let root = repository.0.as_path();
@@ -1657,9 +1776,10 @@ mod tests {
         let third = commit_file(root, "let x = 1; // @ts-expect-error why\n", "three");
         let files = BTreeMap::from([("a.ts".to_string(), String::new())]);
 
+        let window = [third.as_str(), second.as_str(), first.as_str()];
         assert_eq!(
-            suppression_only_edits(root, None, "200", &files),
-            BTreeSet::from([(third, "a.ts".to_string())])
+            suppression_only_edits(root, &window, &files),
+            BTreeSet::from([(third.clone(), "a.ts".to_string())])
         );
         let history = captured_history_at(root, None, &files);
         let ids = history
@@ -1681,7 +1801,7 @@ mod tests {
         permissions.set_readonly(false);
         fs::set_permissions(&object, permissions).unwrap();
         fs::remove_file(&object).unwrap();
-        assert!(suppression_only_edits(root, None, "200", &files).is_empty());
+        assert!(suppression_only_edits(root, &window, &files).is_empty());
     }
 
     #[test]
@@ -1725,15 +1845,7 @@ mod tests {
     }
 
     #[test]
-    fn shallow_boundary_truncates_only_a_partial_history_window() {
-        assert!(shallow_window_truncated(true, 0));
-        assert!(shallow_window_truncated(true, HISTORY_WINDOW - 1));
-        assert!(!shallow_window_truncated(true, HISTORY_WINDOW));
-        assert!(!shallow_window_truncated(false, 0));
-    }
-
-    #[test]
-    fn parse_history_log_fails_closed_for_partial_shallow_window_and_accepts_full_window() {
+    fn parse_history_log_fails_closed_when_a_shallow_clone_cannot_fill_the_window() {
         let files = BTreeMap::from([
             ("a.rs".into(), "fn a() {}\n".into()),
             ("b.rs".into(), "fn b() {}\n".into()),
@@ -1750,12 +1862,14 @@ mod tests {
                 .collect()
         };
 
-        let partial = parse_history_log(&make_log(HISTORY_WINDOW - 1), &files, true);
+        // Git ran out of commits inside a shallow clone before the window filled.
+        let partial = parse_history_log(&make_log(HISTORY_WINDOW), &files, true, true);
         assert!(!partial.available);
         assert!(partial.shallow);
         assert!(partial.commits.is_empty());
 
-        let full_shallow = parse_history_log(&make_log(HISTORY_WINDOW), &files, true);
+        // The window filled before the shallow boundary.
+        let full_shallow = parse_history_log(&make_log(1), &files, true, false);
         assert!(full_shallow.available);
         assert!(!full_shallow.shallow);
         assert_eq!(full_shallow.commits.len(), 1);
@@ -1763,7 +1877,7 @@ mod tests {
         assert_eq!(full_shallow.commits[0].files, vec!["a.rs", "b.rs"]);
         assert!(full_shallow.commits[0].root);
 
-        let non_shallow = parse_history_log(&make_log(1), &files, false);
+        let non_shallow = parse_history_log(&make_log(1), &files, false, true);
         assert!(non_shallow.available);
         assert!(!non_shallow.shallow);
         assert_eq!(non_shallow.commits.len(), 1);
@@ -1772,6 +1886,7 @@ mod tests {
             "\u{1e}child root\u{1f}fix: the bug\na.rs\n\u{1e}root\u{1f}\nb.rs\n",
             &files,
             false,
+            true,
         );
         assert_eq!(parented.commits[0].id, "child");
         assert_eq!(parented.commits[0].subject, "fix: the bug");

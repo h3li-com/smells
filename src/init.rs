@@ -451,7 +451,7 @@ pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> St
     if outcome.kept_policy_error.is_some() {
         let _ = writeln!(
             out,
-            "  1. fix the policy error above, or rerun `smells init{path_arg} --force` to replace it with the starter policy"
+            "  1. smells policy upgrade{path_arg}   # move it to this scanner's rule contracts, keeping your modes and values\n  2. if the error remains, fix it above or rerun `smells init{path_arg} --force` to replace it with the starter policy"
         );
         return out;
     }
