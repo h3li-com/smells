@@ -5209,6 +5209,12 @@ fn subproject_hook_skips_changes_outside_its_folder_but_scans_its_own_sources() 
             "HEAD",
         ])
     };
+    let empty = hook();
+    assert_eq!(empty.status.code(), Some(0), "{empty:?}");
+    assert!(
+        String::from_utf8_lossy(&empty.stdout).contains("scan skipped: nothing is staged, so"),
+        "an empty commit says nothing is staged at all: {empty:?}"
+    );
     workspace.source("src/lib.rs", "pub fn root() {}\npub fn more() {}\n");
     workspace.git(&["add", "-A"]);
     let outside = hook();

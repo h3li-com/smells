@@ -1094,7 +1094,11 @@ fn skip_hook_scan(options: &CheckOptions) -> Result<bool, String> {
     let Some(changes) = skippable_hook_commit(options)? else {
         return Ok(false);
     };
-    let scope = options.policy_path.parent().unwrap_or(Path::new(""));
+    let mut scope = options.policy_path.parent().unwrap_or(Path::new(""));
+    // An empty commit says so plainly, even in a subproject hook.
+    if changes == 0 && !crate::input::anything_staged(&options.policy_path)? {
+        scope = Path::new("");
+    }
     let line = hook_skip_line(changes, scope);
     // Replace the previous Finding Log so it never shows an older scan as this one.
     if let Some(path) = options.log_path.as_deref() {

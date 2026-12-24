@@ -1728,6 +1728,18 @@ pub(crate) fn staged_changes_outside_scan(
     Ok((!relevant).then_some(changes.len()))
 }
 
+/// Whether the index differs from `HEAD` anywhere in the repository, not only under
+/// the policy's folder: tells an empty commit apart from changes elsewhere.
+pub(crate) fn anything_staged(policy_path: &Path) -> Result<bool, String> {
+    let (scope, _) = staged_scope(policy_path)?;
+    let root = staged_root_for(&scope)?;
+    let names = git(
+        &root,
+        &["diff", "--cached", "--name-only", "-z", "HEAD", "--"],
+    )?;
+    Ok(!names.is_empty())
+}
+
 /// Whether a staged scan reads `path` as a source, manifest or migration artifact.
 fn scanned_path(path: &Path, registry: &Registry, policy: &Policy) -> bool {
     !excluded(path, policy)
