@@ -1,3 +1,5 @@
+pub(crate) mod git_batch;
+
 use std::fs;
 
 use crate::{

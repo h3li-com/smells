@@ -1308,13 +1308,23 @@ fn refinery_embeds_path(
     implementation: &Implementation,
     target_path: &str,
 ) -> bool {
+    static EXPLICIT: OnceLock<Regex> = OnceLock::new();
+    static DEFAULT: OnceLock<Regex> = OnceLock::new();
     let target = implementation_relative_path(implementation, target_path);
-    let explicit = Regex::new(r#"embed_migrations!\s*\(\s*\"([^\"\\]+)\"\s*\)"#)
-        .expect("static Refinery embedding regex");
-    let default = Regex::new(r"embed_migrations!\s*\(\s*\)")
-        .expect("static default Refinery embedding regex");
+    let explicit = EXPLICIT.get_or_init(|| {
+        Regex::new(r#"embed_migrations!\s*\(\s*\"([^\"\\]+)\"\s*\)"#)
+            .expect("static Refinery embedding regex")
+    });
+    let default = DEFAULT.get_or_init(|| {
+        Regex::new(r"embed_migrations!\s*\(\s*\)").expect("static default Refinery embedding regex")
+    });
     implementation.source_files.iter().any(|source_path| {
         files.get(source_path).is_some_and(|source| {
+            // The lexer is the expensive step, so skip sources that cannot carry
+            // the embedding call before stripping their comments and strings.
+            if !source.contains("refinery") || !source.contains("embed_migrations!") {
+                return false;
+            }
             let Some(code) = code_only(source_path, source) else {
                 return false;
             };
@@ -1350,6 +1360,9 @@ fn embedded_directory_matches(
     let target = implementation_relative_path(implementation, target_path);
     implementation.source_files.iter().any(|source_path| {
         files.get(source_path).is_some_and(|source| {
+            if !source.contains(source_marker) {
+                return false;
+            }
             let Some(code) = code_only(source_path, source) else {
                 return false;
             };
@@ -1417,10 +1430,16 @@ fn sqlx_embeds_path(
 }
 
 fn sea_orm_registry_contains(code: &str, module_name: &str) -> bool {
-    let registries = Regex::new(
-        r"(?s)impl\s+MigratorTrait\s+for\s+[A-Za-z_][A-Za-z0-9_]*[^{}]*\{.*?fn\s+migrations\s*\([^)]*\)[^{]*\{.*?vec!\s*\[(.*?)\]",
-    )
-    .expect("static SeaORM registry regex");
+    static REGISTRIES: OnceLock<Regex> = OnceLock::new();
+    let registries = REGISTRIES.get_or_init(|| {
+        Regex::new(
+            r"(?s)impl\s+MigratorTrait\s+for\s+[A-Za-z_][A-Za-z0-9_]*[^{}]*\{.*?fn\s+migrations\s*\([^)]*\)[^{]*\{.*?vec!\s*\[(.*?)\]",
+        )
+        .expect("static SeaORM registry regex")
+    });
+    if !registries.is_match(code) {
+        return false;
+    }
     let member = Regex::new(&format!(
         r"\b{}\s*::\s*Migration\b",
         regex::escape(module_name)
@@ -1467,8 +1486,12 @@ fn inferred_rust(
         &REFINERY_SIGNATURE,
         r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+migration\s*\(\s*\)\s*->\s*String\b",
     );
-    let embedded = refinery_embeds_path(files, implementation, path);
-    if versioned_refinery_file && refinery_signature && embedded {
+    // Scanning the implementation for the embedding call is the expensive check,
+    // so it runs only for files that already have the Refinery shape.
+    if versioned_refinery_file
+        && refinery_signature
+        && refinery_embeds_path(files, implementation, path)
+    {
         return Some(inferred_role(
             "refinery",
             path,
@@ -1481,16 +1504,19 @@ fn inferred_rust(
         ));
     }
     let module_name = sea_orm_module_path(implementation, path)?;
-    let sea_orm_registered = implementation.source_files.iter().any(|path| {
-        files.get(path).is_some_and(|candidate| {
-            code_only(path, candidate)
-                .is_some_and(|code| sea_orm_registry_contains(&code, &module_name))
+    let sea_orm_registered = || {
+        implementation.source_files.iter().any(|path| {
+            files.get(path).is_some_and(|candidate| {
+                candidate.contains("MigratorTrait")
+                    && code_only(path, candidate)
+                        .is_some_and(|code| sea_orm_registry_contains(&code, &module_name))
+            })
         })
-    });
+    };
     if code.contains("sea_orm_migration")
         && code.contains("DeriveMigrationName")
         && code.contains("impl MigrationTrait for Migration")
-        && sea_orm_registered
+        && sea_orm_registered()
     {
         return Some(inferred_role(
             "sea_orm",

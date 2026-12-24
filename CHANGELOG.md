@@ -4,6 +4,12 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- Faster scans on large Rust repositories. Migration inference checks for Refinery
+  and SeaORM markers before it lexes a crate and compiles its regexes once, so a cold
+  nushell scan drops from about 102 s to 24 s with identical findings. Staged and
+  reference captures read blobs through one `git cat-file --batch` process instead of
+  one process per file, so the nushell hook drops from about 283 s to 39 s. A
+  malformed batch response fails the scan closed.
 - The hook's skip notice names the policy's folder for a subproject hook
   ("nothing is staged under backend/, the folder this policy scans") and says
   "nothing is staged" for an empty commit, instead of "none of the 0 staged change(s)".

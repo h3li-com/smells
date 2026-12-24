@@ -13,6 +13,7 @@ use std::{
 
 mod suppression_edits;
 
+use crate::adapters::outbound::repository::git_batch::{CAT_FILE_FAILED, git_blobs};
 use suppression_edits::suppression_only_edits;
 
 /// Number of most recent commits that change scanned source files captured
@@ -953,7 +954,7 @@ fn validate_staged_path(name: &str, path: &Path) -> Result<(), String> {
 }
 
 fn capture_staged_blob(
-    root: &Path,
+    blobs: &BTreeMap<String, Vec<u8>>,
     name: &str,
     mode: &str,
     oid: &str,
@@ -966,7 +967,45 @@ fn capture_staged_blob(
             format!("staged source is not a regular file: {name}")
         });
     }
-    source_text(git(root, &["cat-file", "blob", oid])?, name)
+    // Two paths can share one blob, so each reader takes its own copy.
+    let bytes = blobs.get(oid).cloned().ok_or(CAT_FILE_FAILED)?;
+    source_text(bytes, name)
+}
+
+/// What `staged_corpus` does with one index entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StagedRole {
+    /// A scanned source file or a captured runtime manifest.
+    Source {
+        is_manifest: bool,
+    },
+    /// A symbolic link that may name a staged directory.
+    Link,
+    Skip,
+}
+
+fn staged_role(name: &str, mode: &str, registry: &Registry, policy: &Policy) -> StagedRole {
+    let path = Path::new(name);
+    if excluded(path, policy) {
+        return StagedRole::Skip;
+    }
+    let is_manifest = captured_manifest(path, registry);
+    if is_manifest || source_file(path, &registry.language) {
+        StagedRole::Source { is_manifest }
+    } else if mode == "120000" {
+        StagedRole::Link
+    } else {
+        StagedRole::Skip
+    }
+}
+
+/// Whether `staged_corpus` reads the content of this index entry from the batch.
+fn staged_corpus_reads(name: &str, mode: &str, registry: &Registry, policy: &Policy) -> bool {
+    matches!(mode, "100644" | "100755")
+        && matches!(
+            staged_role(name, mode, registry, policy),
+            StagedRole::Source { .. }
+        )
 }
 
 fn capture_staged_artifact(
@@ -989,24 +1028,56 @@ fn staged_corpus(
     registry: &Registry,
     policy: &Policy,
 ) -> Result<CapturedCorpus, String> {
+    let blobs = git_blobs(
+        root,
+        entries
+            .iter()
+            .filter(|(name, (mode, _))| staged_corpus_reads(name, mode, registry, policy))
+            .map(|(_, (_, oid))| oid.as_str()),
+    )?;
+    let index = StagedIndex {
+        root,
+        entries,
+        blobs: &blobs,
+        registry,
+        policy,
+    };
     let mut corpus = CapturedCorpus::default();
     for (name, (mode, oid)) in entries {
-        let path = Path::new(name);
-        if excluded(path, policy) {
-            continue;
-        }
-        if !source_file(path, &registry.language) && !captured_manifest(path, registry) {
-            if mode == "120000" {
-                capture_staged_link(root, name, oid, entries, &mut corpus)?;
-            }
-            continue;
-        }
-        validate_staged_path(name, path)?;
-        let is_manifest = captured_manifest(path, registry);
-        let source = capture_staged_blob(root, name, mode, oid, is_manifest)?;
-        record_staged_source(&mut corpus, name, source, is_manifest, policy)?;
+        index.capture_entry(name, mode, oid, &mut corpus)?;
     }
     Ok(corpus)
+}
+
+/// The staged index and the blobs read from it in one batch.
+struct StagedIndex<'a> {
+    root: &'a Path,
+    entries: &'a IndexEntries,
+    blobs: &'a BTreeMap<String, Vec<u8>>,
+    registry: &'a Registry,
+    policy: &'a Policy,
+}
+
+impl StagedIndex<'_> {
+    /// Adds one staged index entry to the corpus: a scanned source or manifest, or
+    /// a symbolic link that may point at one; anything else is skipped.
+    fn capture_entry(
+        &self,
+        name: &str,
+        mode: &str,
+        oid: &str,
+        corpus: &mut CapturedCorpus,
+    ) -> Result<(), String> {
+        match staged_role(name, mode, self.registry, self.policy) {
+            StagedRole::Skip => Ok(()),
+            StagedRole::Link => capture_staged_link(self.root, name, oid, self.entries, corpus),
+            StagedRole::Source { is_manifest } => {
+                validate_staged_path(name, Path::new(name))?;
+                let source = capture_staged_blob(self.blobs, name, mode, oid, is_manifest)?;
+                record_staged_source(corpus, name, source, is_manifest, self.policy)
+            }
+        }
+    }
 }
 
 /// Adds a captured staged blob as a manifest or a source file, within the
