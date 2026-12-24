@@ -72,6 +72,17 @@ set before a scan.
 - The only exception mechanism is a syntax-aware source comment: `smells: ignore[exact-rule-id] -- non-empty reason`. It applies to that rule on the next declaration, allowing blank lines and decorators/attributes. Separate rules require separate directives. Malformed, unknown, misplaced, duplicate, and unused directives exit 2. Multi-location findings can be suppressed only at the reported primary declaration; scanner failures are unsuppressible. Ignored findings remain visible with `ignored_match` state and their reason. When the targeted rule is incomplete, its directive remains visible as `unverified_due_to_incomplete_rule` because the scanner cannot prove it unused; the scan still exits 2.
 - Automatic provider execution and source active-cfg selection remain outside the scanner. Provider evidence manifests are validated through `--evidence`; unknown fields/groups/rules/parameters or unsupported versions/scope are rejected. A suppression does not alter the policy or hide the underlying match.
 
+## Setup scan in `smells init`
+
+When `smells init` writes a starter policy, it scans the repository with that policy before it reports success:
+
+- **Pair budget.** The scan counts the exact comparisons each similarity join needs. If the largest need exceeds the starter `limits.maximum_pairs`, `init` raises it to twice the need, rounded up to 50,000, and prints the old value, the new value and the measured need. The limit bounds scan cost only; no rule, mode or threshold changes.
+- **Fixture folders.** If a file inside a fixture folder (`snapshots`, `fixtures`, `testdata`, `__snapshots__`, ...) is not UTF-8 text or does not parse, `init` adds that folder name to `exclude_directories` and names the file. It excludes at most 16 folders this way.
+- **Everything else fails.** Any other capture failure or unparsable source prints `✗ scan` with the file and the fix and exits `2`, so `init` does not report success when every later scan would fail.
+- **Rules that cannot run yet.** If a rule cannot run, for example the history rules in a repository without Git history, `init` prints `! scan`, names each rule with the scanner's reason, and exits `0`. `smells check` reports those rules as incomplete (exit `2`) until the cause is fixed.
+
+`init` never changes a policy it keeps, so none of this runs on an existing policy.
+
 ## Integration preflight
 
 `smells doctor` audits an integration and codebase health with zero required flags. When `--policy` is omitted, it auto-discovers a single standard policy file under `--path` (default `.`), or falls back with a warning to the built-in Rust, Python, or TypeScript starter policy when a single language manifest (`Cargo.toml`, `pyproject.toml`, or `package.json`) is present; ambiguous layouts fail closed. When `--base` is omitted, it automatically compares against `origin/main` or `origin/master` when present. It reports one row per setup check, each `ok`, `warn`, or `error`:

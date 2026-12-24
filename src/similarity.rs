@@ -139,18 +139,40 @@ fn reference_jaccard_pairs(
             }
         }
     }
+    record_comparisons(comparisons);
     if comparisons > maximum_pairs {
         return Err(pair_budget_error(comparisons, maximum_pairs));
     }
     Ok(matches)
 }
 
+thread_local! {
+    /// Largest number of exact comparisons any join on this thread has needed.
+    /// Analysis runs on the caller's thread, so `smells init` reads exactly its own
+    /// measuring scan here to size `limits.maximum_pairs`.
+    static PEAK_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn record_comparisons(comparisons: usize) {
+    PEAK_COMPARISONS.with(|peak| peak.set(peak.get().max(comparisons)));
+}
+
+/// Returns the largest join seen on this thread since the last call and starts a
+/// new window.
+pub(crate) fn take_peak_comparisons() -> usize {
+    PEAK_COMPARISONS.with(|peak| peak.replace(0))
+}
+
+/// Start of every pair-budget error, so `init` can tell its own deliberate
+/// overruns apart from other rule errors.
+pub(crate) const PAIR_BUDGET_EXCEEDED: &str = "maximum_pairs budget exceeded";
+
 /// Reports the exact budget the scan needs, so the developer can finish an
 /// incomplete scan without guessing. `needed` counts every candidate pair the
 /// join would verify; pairs past the limit are counted but never verified.
 fn pair_budget_error(needed: usize, maximum_pairs: usize) -> String {
     format!(
-        "maximum_pairs budget exceeded: this scan needs {needed} exact comparisons; policy limit is {maximum_pairs}; set `limits.maximum_pairs` to at least {needed} in the policy file or scan a narrower --path"
+        "{PAIR_BUDGET_EXCEEDED}: this scan needs {needed} exact comparisons; policy limit is {maximum_pairs}; set `limits.maximum_pairs` to at least {needed} in the policy file or scan a narrower --path"
     )
 }
 
@@ -548,6 +570,7 @@ pub(crate) fn exact_jaccard_pairs(
         }
         join.index_record(right, &ordered, similarity);
     }
+    record_comparisons(join.comparisons);
     if !within_budget {
         return Err(pair_budget_error(join.comparisons, maximum_pairs));
     }

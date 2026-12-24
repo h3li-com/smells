@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod errors;
 #[path = "report/guidance.rs"]
 mod guidance;
 #[path = "report/model.rs"]
@@ -19,6 +20,7 @@ mod model;
 #[path = "report/table.rs"]
 mod table;
 
+pub(crate) use errors::{file_errors, rule_errors};
 use guidance::{
     REFERENCE_RESEARCH_ACTION, REFERENCE_RESEARCH_REQUIRED_BEFORE,
     REFERENCE_RESEARCH_UNAVAILABLE_ACTION, RuleMetadata, guidance, research_gated_review,

@@ -4,6 +4,22 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- `smells init` now runs the starter policy it writes before reporting success
+  (`✓ scan N source file(s) scan cleanly with this policy`).
+  - It raises `limits.maximum_pairs` when this repository's largest similarity join
+    needs more exact comparisons than the starter allows: to twice the measured need,
+    rounded up to 50,000, and it says so. That keeps large repositories (nushell,
+    SQLAlchemy, TypeORM, Drizzle) from failing every commit after setup. The limit
+    bounds scan cost only; no rule, mode or threshold changes.
+  - It adds a fixture folder (`snapshots`, `fixtures`, `testdata`, `__snapshots__`,
+    ...) to `exclude_directories` when a file in it is not UTF-8 text or does not
+    parse, and names that file.
+  - Any other capture failure or unparsable source stops `init` with `✗ scan`, the
+    file and the fix, and exit code 2, instead of a ✓ that every later scan
+    contradicts. An existing policy that `init` keeps is not changed.
+  - When a rule cannot run, such as the history rules in a repository without Git
+    history, `init` prints `! scan` and names each rule with the reason instead of
+    `✓ ... scan cleanly`; `smells check` reports those rules as incomplete.
 - Faster scans on large Rust repositories. Migration inference checks for Refinery
   and SeaORM markers before it lexes a crate and compiles its regexes once, so a cold
   nushell scan drops from about 102 s to 24 s with identical findings. Staged and

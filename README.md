@@ -165,7 +165,7 @@ Not supported yet: Java, Kotlin, JavaScript, and JSX. `smells` complements your 
 
 | Command | What it does |
 | --- | --- |
-| `smells init` | Offline setup: writes starter `quality-policy.json`, updates `.gitignore`, and installs pre-commit hook with `--hook` |
+| `smells init` | Offline setup: writes starter `quality-policy.json`, scans with it (sizing `maximum_pairs`, excluding broken fixture folders, naming rules that cannot run yet), updates `.gitignore`, and installs pre-commit hook with `--hook` |
 | `smells doctor` | Zero-config health score, 5-category scorecard, smell table, burn rate & trend, setup checks, and next steps |
 | `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder) |
 | `smells check --staged --base HEAD` | Scan staged files before committing |
