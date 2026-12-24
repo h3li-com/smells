@@ -4,6 +4,10 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- `smells doctor` reports non-UTF-8 source files and empty-corpus capture failures
+  under `✗ scan` rather than blaming `✗ policy`, and when a `scan` error is a
+  `maximum_pairs` budget overrun its `Next steps` direct you to `smells init` (or
+  raising `limits.maximum_pairs`) instead of parser-fixture exclusions.
 - `smells init` now runs the starter policy it writes before reporting success
   (`✓ scan N source file(s) scan cleanly with this policy`).
   - It raises `limits.maximum_pairs` when this repository's largest similarity join
