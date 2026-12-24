@@ -642,11 +642,12 @@ fn next_steps(
     blocking: usize,
 ) -> Vec<String> {
     let mut steps = Vec::new();
-    if let ResolvedPolicy::BuiltIn { .. } = policy_source {
+    let built_in_policy = matches!(policy_source, ResolvedPolicy::BuiltIn { .. });
+    if built_in_policy {
         steps.push(init_policy_command(root, None));
     }
     // A check that would exit 2 is not a next step; the error has to be fixed first.
-    if let Some(step) = error_step(checks) {
+    if let Some(step) = error_step(checks, built_in_policy) {
         steps.push(step);
         return steps;
     }
@@ -666,21 +667,37 @@ fn next_steps(
 }
 
 /// The step that tells the user to fix the checks that errored, if any did.
-fn error_step(checks: &[Check]) -> Option<String> {
+fn error_step(checks: &[Check], built_in_policy: bool) -> Option<String> {
     let mut errors = checks
         .iter()
         .filter(|check| check.status == Status::Error)
         .peekable();
     errors.peek()?;
-    Some(
-        if errors.any(|check| check.id == "scan") {
-            "fix the errors above (exclude intentionally broken files, such as parser \
-             fixtures, with exclude_directories in quality-policy.json), then rerun smells doctor"
+    let Some(scan) = errors.find(|check| check.id == "scan") else {
+        return Some("fix the errors above, then rerun smells doctor".into());
+    };
+    Some(scan_error_step(&scan.detail, built_in_policy).into())
+}
+
+fn scan_error_step(detail: &str, built_in_policy: bool) -> &'static str {
+    if detail.contains(crate::similarity::PAIR_BUDGET_EXCEEDED) {
+        if built_in_policy {
+            "rerun smells doctor after smells init raises limits.maximum_pairs for this repository"
         } else {
-            "fix the errors above, then rerun smells doctor"
+            "raise limits.maximum_pairs in the policy file, then rerun smells doctor"
         }
-        .into(),
-    )
+    } else {
+        "fix the errors above (exclude intentionally broken files, such as parser \
+         fixtures, with exclude_directories in quality-policy.json), then rerun smells doctor"
+    }
+}
+
+fn capture_error_check(error: &input::CaptureError) -> Check {
+    let id = match error {
+        input::CaptureError::NonUtf8Source(_) | input::CaptureError::NoSourceFiles { .. } => "scan",
+        input::CaptureError::Other(_) => "policy",
+    };
+    check(id, Status::Error, error.to_string())
 }
 
 /// The `smells check` command line that gates this folder.
@@ -897,16 +914,17 @@ fn diagnose_inputs(
     Option<String>,
 ) {
     let captured = match policy_source {
-        ResolvedPolicy::File(path) => input::working_tree(root, path, &SelectionOptions::default()),
+        ResolvedPolicy::File(path) => {
+            input::working_tree_capture(root, path, &SelectionOptions::default())
+        }
         ResolvedPolicy::BuiltIn { text, .. } => {
             input::working_tree_with_policy_text(root, text, &SelectionOptions::default())
-                .map_err(String::from)
         }
     };
     let mut captured = match captured {
         Ok(captured) => captured,
         Err(error) => {
-            checks.push(check("policy", Status::Error, error));
+            checks.push(capture_error_check(&error));
             return (None, None, None, None);
         }
     };
@@ -3927,5 +3945,90 @@ mod tests {
         let empty = empty_burndown("HEAD~1", true);
         seed_burn_rate_ledger(dir, "rust-v1", diag, Some(&empty), None, None);
         assert!(crate::burn_rate::load_ledger(ledger_file).is_empty());
+    }
+
+    #[test]
+    fn pair_budget_scan_error_suggests_init_or_raising_limit() {
+        let built_in = ResolvedPolicy::BuiltIn {
+            rule_pack: "rust-v1",
+            text: "",
+        };
+        let file = ResolvedPolicy::File(PathBuf::from("app/quality-policy.json"));
+        let pair_error = [check(
+            "scan",
+            Status::Error,
+            "1 scan error(s); first: rule rust.duplicate_functions: maximum_pairs budget exceeded",
+        )];
+        assert_eq!(
+            next_steps(Path::new("."), &built_in, None, None, &pair_error, 0),
+            vec![
+                "smells init".to_string(),
+                "rerun smells doctor after smells init raises limits.maximum_pairs for this repository".to_string(),
+            ]
+        );
+        assert_eq!(
+            next_steps(Path::new("app"), &file, None, None, &pair_error, 0),
+            vec![
+                "raise limits.maximum_pairs in the policy file, then rerun smells doctor"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_errors_report_corpus_failures_as_scan_and_policy_errors_as_policy() {
+        let non_utf8 = capture_error_check(&input::CaptureError::NonUtf8Source(
+            "tests/snapshots/sample.rs".into(),
+        ));
+        assert_eq!((non_utf8.id, non_utf8.status), ("scan", Status::Error));
+        assert!(non_utf8.detail.contains("tests/snapshots/sample.rs"));
+
+        let empty = capture_error_check(&input::CaptureError::NoSourceFiles {
+            language: "rust".into(),
+        });
+        assert_eq!((empty.id, empty.status), ("scan", Status::Error));
+
+        let other = capture_error_check(&input::CaptureError::Other("bad policy".into()));
+        assert_eq!((other.id, other.status), ("policy", Status::Error));
+
+        let dir =
+            std::env::temp_dir().join(format!("smells-doctor-nonutf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/bad.rs"), [0xff, 0xfe, b'\n']).unwrap();
+
+        let built_in_report = diagnose(&dir, None, None, None);
+        assert_eq!(exit_code(&built_in_report.checks), 2);
+        assert!(
+            built_in_report.checks.iter().any(|c| c.id == "scan"
+                && c.status == Status::Error
+                && c.detail.contains("src/bad.rs")),
+            "{:?}",
+            built_in_report.checks
+        );
+        assert!(
+            !built_in_report
+                .checks
+                .iter()
+                .any(|c| c.id == "policy" && c.status == Status::Error)
+        );
+
+        // Same check id when an explicit policy file is present.
+        fs::write(dir.join("quality-policy.json"), RUST_STARTER_POLICY).unwrap();
+        let file_report = diagnose(&dir, None, None, None);
+        assert_eq!(exit_code(&file_report.checks), 2);
+        assert!(
+            file_report.checks.iter().any(|c| c.id == "scan"
+                && c.status == Status::Error
+                && c.detail.contains("src/bad.rs")),
+            "{:?}",
+            file_report.checks
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

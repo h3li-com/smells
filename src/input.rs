@@ -839,15 +839,19 @@ pub(crate) fn working_tree(
     policy_path: &Path,
     selection: &SelectionOptions,
 ) -> Result<CapturedInput, String> {
+    working_tree_capture(root, policy_path, selection).map_err(String::from)
+}
+
+pub(crate) fn working_tree_capture(
+    root: &Path,
+    policy_path: &Path,
+    selection: &SelectionOptions,
+) -> Result<CapturedInput, CaptureError> {
     let policy_text = text(
         fs::read(policy_path).map_err(|e| format!("cannot read policy: {e}"))?,
         "policy",
     )?;
-    Ok(working_tree_with_policy_text(
-        root,
-        &policy_text,
-        selection,
-    )?)
+    working_tree_with_policy_text(root, &policy_text, selection)
 }
 
 pub(crate) fn working_tree_with_policy_text(
