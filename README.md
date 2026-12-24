@@ -67,8 +67,8 @@ smells check --base origin/main
 ```
 
 ```text
-Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy smell(s) unchanged).
-Burn rate (since adoption 56e1659, across 12 commits (33d)): Blockers 70 -> 30 (-40, -57%) · Review 1 -> 1 (+0) · Improving · ~3.3 blockers burned/commit (~8.5/week) · ~9 commits to 0 blockers at this pace
+Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy blocking smell(s) unchanged; 1 review, 0 ignored).
+Lifetime burn rate (since adoption 56e1659, across 12 commits (33d)): Blockers 70 -> 30 (-40, -57%) · Review 1 -> 1 (+0) · Improving · ~3.3 blockers burned/commit (~8.5/week) · ~9 commits to 0 blockers at this pace
 Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | legacy_review: 0 | delta: +1 | new_ignores: 0
   F000001 | blocking | python.function_arguments | orders.py:1:1 — Long Parameter List (`publish`: parameter count 8, matches > 7)
 Finding Log: smells-findings.log
@@ -165,7 +165,7 @@ Not supported yet: Java, Kotlin, JavaScript, and JSX. `smells` complements your 
 
 | Command | What it does |
 | --- | --- |
-| `smells init` | Offline setup: writes starter `quality-policy.json`, updates `.gitignore`, and installs pre-commit hook with `--hook` |
+| `smells init` | Offline setup: writes starter `quality-policy.json`, scans with it (sizing `maximum_pairs`, excluding broken fixture folders, naming rules that cannot run yet), updates `.gitignore`, and installs pre-commit hook with `--hook` |
 | `smells doctor` | Zero-config health score, 5-category scorecard, smell table, burn rate & trend, setup checks, and next steps |
 | `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder) |
 | `smells check --staged --base HEAD` | Scan staged files before committing |

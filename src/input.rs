@@ -13,6 +13,7 @@ use std::{
 
 mod suppression_edits;
 
+use crate::adapters::outbound::repository::git_batch::{CAT_FILE_FAILED, git_blobs};
 use suppression_edits::suppression_only_edits;
 
 /// Number of most recent commits that change scanned source files captured
@@ -44,15 +45,63 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 fn text(bytes: Vec<u8>, label: &str) -> Result<String, String> {
-    String::from_utf8(bytes).map_err(|_| format!("non-UTF-8 input: {label}"))
+    String::from_utf8(bytes).map_err(|_| format!("{NON_UTF8_INPUT}{label}"))
+}
+
+const NON_UTF8_INPUT: &str = "non-UTF-8 input: ";
+
+const WORKING_CORPUS: &str = "source corpus";
+
+/// Why a working-tree capture failed. `init` acts on the first two kinds; every
+/// kind still fails the scan closed with the same message.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CaptureError {
+    /// A scanned source file is not UTF-8 text; holds its repository-relative path.
+    NonUtf8Source(String),
+    /// The folder holds no source file of the policy's language yet.
+    NoSourceFiles {
+        language: String,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonUtf8Source(path) => write!(
+                formatter,
+                "{NON_UTF8_INPUT}{path}; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file"
+            ),
+            Self::NoSourceFiles { language } => {
+                write!(formatter, "{WORKING_CORPUS} contains no {language} files")
+            }
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for CaptureError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for CaptureError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_string())
+    }
+}
+
+impl From<CaptureError> for String {
+    fn from(error: CaptureError) -> Self {
+        error.to_string()
+    }
 }
 
 /// Decodes a scanned source file. The scan still fails closed on bytes it cannot
 /// read, but the error names the policy key that keeps fixtures out of the scan.
-fn source_text(bytes: Vec<u8>, name: &str) -> Result<String, String> {
-    text(bytes, name).map_err(|error| {
-        format!("{error}; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file")
-    })
+fn source_text(bytes: Vec<u8>, name: &str) -> Result<String, CaptureError> {
+    String::from_utf8(bytes).map_err(|_| CaptureError::NonUtf8Source(name.to_string()))
 }
 
 fn excluded(path: &Path, policy: &Policy) -> bool {
@@ -218,7 +267,7 @@ fn walk(
     policy: &Policy,
     registry: &Registry,
     corpus: &mut CapturedCorpus,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let mut entries = fs::read_dir(dir)
         .map_err(|e| format!("cannot enumerate source directory: {e}"))?
         .collect::<Result<Vec<_>, _>>()
@@ -259,7 +308,7 @@ fn capture_working_file(
     policy: &Policy,
     corpus: &mut CapturedCorpus,
     is_manifest: bool,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let name = relative
         .to_str()
         .ok_or("source path is not UTF-8")?
@@ -286,7 +335,7 @@ fn walk_entry(
     policy: &Policy,
     registry: &Registry,
     corpus: &mut CapturedCorpus,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let path = entry.path();
     let relative = path
         .strip_prefix(root)
@@ -298,7 +347,9 @@ fn walk_entry(
         .file_type()
         .map_err(|e| format!("cannot inspect source entry: {e}"))?;
     if kind.is_symlink() {
-        return capture_working_link(root, &path, relative, registry, corpus);
+        return Ok(capture_working_link(
+            root, &path, relative, registry, corpus,
+        )?);
     }
     if kind.is_dir() {
         return walk(root, &path, policy, registry, corpus);
@@ -792,26 +843,35 @@ pub(crate) fn working_tree(
         fs::read(policy_path).map_err(|e| format!("cannot read policy: {e}"))?,
         "policy",
     )?;
-    working_tree_with_policy_text(root, &policy_text, selection)
+    Ok(working_tree_with_policy_text(
+        root,
+        &policy_text,
+        selection,
+    )?)
 }
 
 pub(crate) fn working_tree_with_policy_text(
     root: &Path,
     policy_text: &str,
     selection: &SelectionOptions,
-) -> Result<CapturedInput, String> {
+) -> Result<CapturedInput, CaptureError> {
     let root = working_root(root)?;
     let registry = crate::policy::registry_for_policy(policy_text)?;
     let policy = crate::policy::parse_with_selection(policy_text, &registry, selection)?;
     let snapshot = working_snapshot(&root, &policy, &registry)?;
-    captured_input(
+    if snapshot.files.is_empty() {
+        return Err(CaptureError::NoSourceFiles {
+            language: registry.language,
+        });
+    }
+    Ok(captured_input(
         snapshot,
         policy_text,
         policy,
         registry,
         "working_tree",
-        "source corpus",
-    )
+        WORKING_CORPUS,
+    )?)
 }
 
 fn working_root(root: &Path) -> Result<PathBuf, String> {
@@ -827,7 +887,7 @@ fn working_snapshot(
     root: &Path,
     policy: &Policy,
     registry: &Registry,
-) -> Result<CapturedSnapshot, String> {
+) -> Result<CapturedSnapshot, CaptureError> {
     let mut corpus = CapturedCorpus::default();
     walk(root, root, policy, registry, &mut corpus)?;
     let CapturedCorpus {
@@ -953,7 +1013,7 @@ fn validate_staged_path(name: &str, path: &Path) -> Result<(), String> {
 }
 
 fn capture_staged_blob(
-    root: &Path,
+    blobs: &BTreeMap<String, Vec<u8>>,
     name: &str,
     mode: &str,
     oid: &str,
@@ -966,7 +1026,45 @@ fn capture_staged_blob(
             format!("staged source is not a regular file: {name}")
         });
     }
-    source_text(git(root, &["cat-file", "blob", oid])?, name)
+    // Two paths can share one blob, so each reader takes its own copy.
+    let bytes = blobs.get(oid).cloned().ok_or(CAT_FILE_FAILED)?;
+    Ok(source_text(bytes, name)?)
+}
+
+/// What `staged_corpus` does with one index entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StagedRole {
+    /// A scanned source file or a captured runtime manifest.
+    Source {
+        is_manifest: bool,
+    },
+    /// A symbolic link that may name a staged directory.
+    Link,
+    Skip,
+}
+
+fn staged_role(name: &str, mode: &str, registry: &Registry, policy: &Policy) -> StagedRole {
+    let path = Path::new(name);
+    if excluded(path, policy) {
+        return StagedRole::Skip;
+    }
+    let is_manifest = captured_manifest(path, registry);
+    if is_manifest || source_file(path, &registry.language) {
+        StagedRole::Source { is_manifest }
+    } else if mode == "120000" {
+        StagedRole::Link
+    } else {
+        StagedRole::Skip
+    }
+}
+
+/// Whether `staged_corpus` reads the content of this index entry from the batch.
+fn staged_corpus_reads(name: &str, mode: &str, registry: &Registry, policy: &Policy) -> bool {
+    matches!(mode, "100644" | "100755")
+        && matches!(
+            staged_role(name, mode, registry, policy),
+            StagedRole::Source { .. }
+        )
 }
 
 fn capture_staged_artifact(
@@ -989,24 +1087,56 @@ fn staged_corpus(
     registry: &Registry,
     policy: &Policy,
 ) -> Result<CapturedCorpus, String> {
+    let blobs = git_blobs(
+        root,
+        entries
+            .iter()
+            .filter(|(name, (mode, _))| staged_corpus_reads(name, mode, registry, policy))
+            .map(|(_, (_, oid))| oid.as_str()),
+    )?;
+    let index = StagedIndex {
+        root,
+        entries,
+        blobs: &blobs,
+        registry,
+        policy,
+    };
     let mut corpus = CapturedCorpus::default();
     for (name, (mode, oid)) in entries {
-        let path = Path::new(name);
-        if excluded(path, policy) {
-            continue;
-        }
-        if !source_file(path, &registry.language) && !captured_manifest(path, registry) {
-            if mode == "120000" {
-                capture_staged_link(root, name, oid, entries, &mut corpus)?;
-            }
-            continue;
-        }
-        validate_staged_path(name, path)?;
-        let is_manifest = captured_manifest(path, registry);
-        let source = capture_staged_blob(root, name, mode, oid, is_manifest)?;
-        record_staged_source(&mut corpus, name, source, is_manifest, policy)?;
+        index.capture_entry(name, mode, oid, &mut corpus)?;
     }
     Ok(corpus)
+}
+
+/// The staged index and the blobs read from it in one batch.
+struct StagedIndex<'a> {
+    root: &'a Path,
+    entries: &'a IndexEntries,
+    blobs: &'a BTreeMap<String, Vec<u8>>,
+    registry: &'a Registry,
+    policy: &'a Policy,
+}
+
+impl StagedIndex<'_> {
+    /// Adds one staged index entry to the corpus: a scanned source or manifest, or
+    /// a symbolic link that may point at one; anything else is skipped.
+    fn capture_entry(
+        &self,
+        name: &str,
+        mode: &str,
+        oid: &str,
+        corpus: &mut CapturedCorpus,
+    ) -> Result<(), String> {
+        match staged_role(name, mode, self.registry, self.policy) {
+            StagedRole::Skip => Ok(()),
+            StagedRole::Link => capture_staged_link(self.root, name, oid, self.entries, corpus),
+            StagedRole::Source { is_manifest } => {
+                validate_staged_path(name, Path::new(name))?;
+                let source = capture_staged_blob(self.blobs, name, mode, oid, is_manifest)?;
+                record_staged_source(corpus, name, source, is_manifest, self.policy)
+            }
+        }
+    }
 }
 
 /// Adds a captured staged blob as a manifest or a source file, within the
@@ -1598,6 +1728,18 @@ pub(crate) fn staged_changes_outside_scan(
     Ok((!relevant).then_some(changes.len()))
 }
 
+/// Whether the index differs from `HEAD` anywhere in the repository, not only under
+/// the policy's folder: tells an empty commit apart from changes elsewhere.
+pub(crate) fn anything_staged(policy_path: &Path) -> Result<bool, String> {
+    let (scope, _) = staged_scope(policy_path)?;
+    let root = staged_root_for(&scope)?;
+    let names = git(
+        &root,
+        &["diff", "--cached", "--name-only", "-z", "HEAD", "--"],
+    )?;
+    Ok(!names.is_empty())
+}
+
 /// Whether a staged scan reads `path` as a source, manifest or migration artifact.
 fn scanned_path(path: &Path, registry: &Registry, policy: &Policy) -> bool {
     !excluded(path, policy)
@@ -1693,15 +1835,44 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_source_error_names_the_file_and_the_exclusion_key() {
+    fn capture_errors_are_typed_and_keep_their_messages() {
         let error = source_text(vec![0xff, 0xfe], "tests/snapshots/sample.rs").unwrap_err();
         assert_eq!(
             error,
+            CaptureError::NonUtf8Source("tests/snapshots/sample.rs".into())
+        );
+        assert_eq!(
+            String::from(error),
             "non-UTF-8 input: tests/snapshots/sample.rs; convert it to UTF-8 or add its folder name to `exclude_directories` in the policy file"
+        );
+        assert_eq!(
+            CaptureError::NoSourceFiles {
+                language: "python".into()
+            }
+            .to_string(),
+            "source corpus contains no python files"
+        );
+        assert_eq!(
+            CaptureError::from("--path must be a source directory"),
+            CaptureError::Other("--path must be a source directory".into())
         );
         assert_eq!(
             source_text(b"fn ok() {}".to_vec(), "ok.rs").unwrap(),
             "fn ok() {}"
+        );
+        let empty = std::env::temp_dir().join(format!("smells-empty-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        let starter = include_str!("../examples/quality-policy.json");
+        let Err(error) =
+            working_tree_with_policy_text(&empty, starter, &SelectionOptions::default())
+        else {
+            panic!("an empty folder has no source to capture");
+        };
+        assert_eq!(
+            error,
+            CaptureError::NoSourceFiles {
+                language: "rust".into()
+            }
         );
     }
 

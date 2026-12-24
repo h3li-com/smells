@@ -26,7 +26,9 @@ src/
 │       └── outbound/repository.rs     # repository state the core needs
 └── adapters/
     ├── inbound/cli.rs                 # driving CLI adapter
-    └── outbound/repository/mod.rs     # driven filesystem/Git adapter
+    └── outbound/repository/
+        ├── mod.rs                     # driven filesystem/Git adapter
+        └── git_batch.rs               # one `git cat-file --batch` process per scan
 ```
 
 There is deliberately no `application/` directory. Use-case orchestration belongs in

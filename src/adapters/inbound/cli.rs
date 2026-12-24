@@ -1001,23 +1001,42 @@ fn show_policy(options: &ShowOptions) -> Result<u8, String> {
     Ok(0)
 }
 
-fn emit_report(report: &report::Report, options: &CheckOptions) -> Result<usize, String> {
+fn emit_report(report: &mut report::Report, options: &CheckOptions) -> Result<usize, String> {
     let saved_json_bytes = options
         .report_path
         .as_deref()
         .map(|path| write_json_report(report, path))
         .transpose()?;
-    if let Some(path) = options.log_path.as_deref() {
-        write_finding_log(report, path)?;
-    }
-    let stdout_json_bytes = match options.log_path.as_deref() {
-        Some(log_path) if options.format.as_deref() != Some("json") => {
-            print_hook_summary(report, log_path, options.report_path.as_deref());
-            0
-        }
-        _ => print_report(report, options.format.as_deref())?,
+    // JSON keeps paths relative to the scanned folder, as its `scope` states.
+    let json_stdout = options.format.as_deref() == Some("json");
+    let mut stdout_bytes = if json_stdout {
+        print_report(report, options.format.as_deref())?
+    } else {
+        0
     };
-    Ok(saved_json_bytes.unwrap_or(stdout_json_bytes))
+    let Some(log_path) = options.log_path.as_deref() else {
+        if !json_stdout {
+            stdout_bytes = print_report(report, options.format.as_deref())?;
+        }
+        return Ok(saved_json_bytes.unwrap_or(stdout_bytes));
+    };
+    // People and agents read the hook summary and the log from the repository root.
+    if options.source.is_none() {
+        report::relocate_for_display(report, &staged_display_prefix(&options.policy_path));
+    }
+    write_finding_log(report, log_path)?;
+    if !json_stdout {
+        print_hook_summary(report, log_path, options.report_path.as_deref());
+    }
+    Ok(saved_json_bytes.unwrap_or(stdout_bytes))
+}
+
+/// `api/` for a staged scan of `api/quality-policy.json`; empty at the root.
+fn staged_display_prefix(policy_path: &Path) -> String {
+    match policy_path.parent().and_then(Path::to_str) {
+        Some("") | None => String::new(),
+        Some(scope) => format!("{}/", scope.trim_end_matches('/')),
+    }
 }
 
 fn should_track_burn_rate(error_count: usize, has_evidence: bool, default_selection: bool) -> bool {
@@ -1066,7 +1085,7 @@ fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
     };
     let mut report = scanner.check(&request)?;
     attach_burn_rate(options, &mut report);
-    metrics::write(emit_report(&report, options)?)?;
+    metrics::write(emit_report(&mut report, options)?)?;
     Ok(report.exit())
 }
 
@@ -1075,7 +1094,12 @@ fn skip_hook_scan(options: &CheckOptions) -> Result<bool, String> {
     let Some(changes) = skippable_hook_commit(options)? else {
         return Ok(false);
     };
-    let line = hook_skip_line(changes);
+    let mut scope = options.policy_path.parent().unwrap_or(Path::new(""));
+    // An empty commit says so plainly, even in a subproject hook.
+    if changes == 0 && !crate::input::anything_staged(&options.policy_path)? {
+        scope = Path::new("");
+    }
+    let line = hook_skip_line(changes, scope);
     // Replace the previous Finding Log so it never shows an older scan as this one.
     if let Some(path) = options.log_path.as_deref() {
         fs::write(path, format!("{line}\n"))
@@ -1104,11 +1128,25 @@ fn skippable_hook_commit(options: &CheckOptions) -> Result<Option<usize>, String
     crate::input::staged_changes_outside_scan(&options.policy_path, &options.selection)
 }
 
-fn hook_skip_line(changes: usize) -> String {
-    format!(
-        "✓ smells: scan skipped: none of the {changes} staged change(s) touch a scanned source, \
-         manifest, migration file, link or the policy, so nothing new can be found against HEAD"
-    )
+/// The skip notice. `changes` counts only staged changes under `scope`, the policy's
+/// folder, so a subproject hook names that folder instead of implying the commit is empty.
+fn hook_skip_line(changes: usize, scope: &Path) -> String {
+    const UNCHANGED: &str = "so nothing new can be found against HEAD";
+    let under = if scope.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!(" under {}/", scope.display())
+    };
+    match (changes, under.is_empty()) {
+        (0, true) => format!("✓ smells: scan skipped: nothing is staged, {UNCHANGED}"),
+        (0, false) => format!(
+            "✓ smells: scan skipped: nothing is staged{under}, the folder this policy scans, {UNCHANGED}"
+        ),
+        _ => format!(
+            "✓ smells: scan skipped: none of the {changes} staged change(s){under} touch a scanned \
+             source, manifest, migration file, link or the policy, {UNCHANGED}"
+        ),
+    }
 }
 
 /// Uses `--coverage`, else finds or offers coverage for a plain working-tree scan. Staged
@@ -1168,7 +1206,7 @@ fn verdict_explanation(
         );
     }
     if let Some(ratchet) = ratchet {
-        return ratchet_verdict_explanation(counts.blocking, ratchet);
+        return ratchet_verdict_explanation(counts, ratchet);
     }
     if counts.blocking > 0 {
         return format!(
@@ -1192,40 +1230,49 @@ fn verdict_explanation(
 }
 
 fn ratchet_verdict_explanation(
-    blocking: usize,
+    counts: VerdictCounts,
     ratchet: &crate::core::ratchet::RatchetSummary,
 ) -> String {
-    if blocking > 0 {
+    // Totals after the change, in the burn-rate line's terms, so the two lines agree.
+    let totals = format!(
+        "{}, {} ignored",
+        review_phrase(counts, "review"),
+        counts.ignored
+    );
+    let reference = &ratchet.reference_ref;
+    let legacy = ratchet.legacy_within_envelope;
+    if counts.blocking > 0 {
         return format!(
-            "Blocked: {blocking} new or worsened blocking smell(s) since {} ({} legacy smell(s) unchanged).",
-            ratchet.reference_ref, ratchet.legacy_within_envelope
+            "Blocked: {} new or worsened blocking smell(s) since {reference} \
+             ({legacy} legacy blocking smell(s) unchanged; {totals}).",
+            counts.blocking
         );
     }
     if ratchet.burndown_delta < 0 {
         return format!(
-            "Passed: 0 new blocking smells and paid down {} legacy blocker(s) since {} ({} legacy left).",
-            ratchet.burndown_delta.unsigned_abs(),
-            ratchet.reference_ref,
-            ratchet.legacy_within_envelope
+            "Passed: 0 new blocking smells and paid down {} legacy blocker(s) since {reference} \
+             ({legacy} legacy left; {totals}).",
+            ratchet.burndown_delta.unsigned_abs()
         );
     }
     format!(
-        "Passed: 0 new blocking smells since {} ({} legacy smell(s) unchanged).",
-        ratchet.reference_ref, ratchet.legacy_within_envelope
+        "Passed: 0 new blocking smells since {reference} \
+         ({legacy} legacy blocking smell(s) unchanged; {totals})."
     )
 }
 
-/// A ratchet scan that blocks never lands, so its trajectory is only what the
-/// commit would do; say so instead of presenting it as recorded history.
+/// The hook verdict counts this commit; the burn rate counts the whole repository
+/// since its origin, so label it as the lifetime trend it is. A ratchet scan that
+/// blocks never lands, so its trajectory is only what the commit would do.
 fn hook_burn_rate_line(
     trajectory: &burn_rate::BurnRateTrajectory,
     counts: VerdictCounts,
     ratchet: bool,
 ) -> String {
     if ratchet && (counts.blocking > 0 || counts.errors > 0) {
-        burn_rate::format_terminal_line_labeled(trajectory, "Burn rate if this commit landed")
+        burn_rate::format_terminal_line(trajectory, "Lifetime burn rate if this commit landed")
     } else {
-        burn_rate::format_terminal_line(trajectory)
+        burn_rate::format_terminal_line(trajectory, "Lifetime burn rate")
     }
 }
 
@@ -1438,6 +1485,19 @@ mod tests {
 
         assert_eq!(writer.bytes, 6);
         assert_eq!(writer.flush().unwrap_err().to_string(), "flush failed");
+    }
+
+    #[test]
+    fn staged_display_prefix_names_the_policy_folder_from_the_repository_root() {
+        assert_eq!(staged_display_prefix(Path::new("quality-policy.json")), "");
+        assert_eq!(
+            staged_display_prefix(Path::new("api/quality-policy.json")),
+            "api/"
+        );
+        assert_eq!(
+            staged_display_prefix(Path::new("apps/web/quality-policy.json")),
+            "apps/web/"
+        );
     }
 
     #[test]
@@ -1712,17 +1772,18 @@ mod tests {
             ignored: 0,
         };
         assert!(hook_burn_rate_line(&trajectory, counts, true)
-            .starts_with("Burn rate if this commit landed (since baseline abcdef1, across 3 commits): Blockers 99 -> 100"));
+            .starts_with("Lifetime burn rate if this commit landed (since baseline abcdef1, across 3 commits): Blockers 99 -> 100"));
         assert!(
             hook_burn_rate_line(&trajectory, counts, false)
-                .starts_with("Burn rate (since baseline")
+                .starts_with("Lifetime burn rate (since baseline")
         );
         let passed = VerdictCounts {
             blocking: 0,
             ..counts
         };
         assert!(
-            hook_burn_rate_line(&trajectory, passed, true).starts_with("Burn rate (since baseline")
+            hook_burn_rate_line(&trajectory, passed, true)
+                .starts_with("Lifetime burn rate (since baseline")
         );
         let errored = VerdictCounts {
             errors: 1,
@@ -1730,7 +1791,7 @@ mod tests {
         };
         assert!(
             hook_burn_rate_line(&trajectory, errored, true)
-                .starts_with("Burn rate if this commit landed"),
+                .starts_with("Lifetime burn rate if this commit landed"),
             "an erroring hook scan blocks the commit too"
         );
     }
@@ -1806,13 +1867,25 @@ mod tests {
         };
         assert_eq!(
             verdict_explanation(base, Some(&ratchet)),
-            "Passed: 0 new blocking smells since HEAD (5 legacy smell(s) unchanged)."
+            "Passed: 0 new blocking smells since HEAD (5 legacy blocking smell(s) unchanged; 0 review, 0 ignored)."
+        );
+        // The verdict's review total matches the burn-rate line: CRAP estimates apart.
+        assert_eq!(
+            verdict_explanation(
+                VerdictCounts {
+                    review: 1824,
+                    crap_estimates: 1179,
+                    ..base
+                },
+                Some(&ratchet)
+            ),
+            "Passed: 0 new blocking smells since HEAD (5 legacy blocking smell(s) unchanged; 645 review + 1179 CRAP estimate(s), 0 ignored)."
         );
         ratchet.burndown_delta = -2;
         ratchet.legacy_within_envelope = 3;
         assert_eq!(
             verdict_explanation(base, Some(&ratchet)),
-            "Passed: 0 new blocking smells and paid down 2 legacy blocker(s) since HEAD (3 legacy left)."
+            "Passed: 0 new blocking smells and paid down 2 legacy blocker(s) since HEAD (3 legacy left; 0 review, 0 ignored)."
         );
         assert_eq!(
             verdict_explanation(
@@ -1822,7 +1895,27 @@ mod tests {
                 },
                 Some(&ratchet)
             ),
-            "Blocked: 1 new or worsened blocking smell(s) since HEAD (3 legacy smell(s) unchanged)."
+            "Blocked: 1 new or worsened blocking smell(s) since HEAD (3 legacy blocking smell(s) unchanged; 0 review, 0 ignored)."
+        );
+    }
+
+    #[test]
+    fn hook_skip_line_names_the_policy_folder_and_an_empty_commit() {
+        assert_eq!(
+            hook_skip_line(0, Path::new("")),
+            "✓ smells: scan skipped: nothing is staged, so nothing new can be found against HEAD"
+        );
+        assert_eq!(
+            hook_skip_line(0, Path::new("backend")),
+            "✓ smells: scan skipped: nothing is staged under backend/, the folder this policy scans, so nothing new can be found against HEAD"
+        );
+        assert_eq!(
+            hook_skip_line(2, Path::new("")),
+            "✓ smells: scan skipped: none of the 2 staged change(s) touch a scanned source, manifest, migration file, link or the policy, so nothing new can be found against HEAD"
+        );
+        assert_eq!(
+            hook_skip_line(1, Path::new("backend")),
+            "✓ smells: scan skipped: none of the 1 staged change(s) under backend/ touch a scanned source, manifest, migration file, link or the policy, so nothing new can be found against HEAD"
         );
     }
 

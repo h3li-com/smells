@@ -13,6 +13,10 @@ use std::{
 
 use crate::{doctor, input};
 
+mod preflight;
+
+use preflight::Preflight;
+
 const DEFAULT_POLICY_FILE: &str = "quality-policy.json";
 const GITIGNORE_ARTIFACTS: [&str; 3] = ["smells-findings.log", "smells-report.json", "lcov.info"];
 
@@ -56,16 +60,20 @@ pub(crate) struct InitOutcome {
     pub gitignore_path: PathBuf,
     pub gitignore_added: Vec<&'static str>,
     pub hook: Option<HookOutcome>,
+    /// The measuring scan run on a policy `init` wrote; `None` for a kept policy.
+    pub preflight: Option<Preflight>,
 }
 
 pub(crate) fn run(options: &InitOptions) -> Result<u8, String> {
     let outcome = apply(options)?;
     print!("{}", format_outcome(&outcome, options));
-    Ok(if outcome.kept_policy_error.is_some() {
-        2
-    } else {
-        0
-    })
+    Ok(
+        if outcome.kept_policy_error.is_some() || preflight_error(&outcome).is_some() {
+            2
+        } else {
+            0
+        },
+    )
 }
 
 pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
@@ -86,9 +94,11 @@ pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
     };
     let policy_path = options.path.join(policy_name);
     let policy_action = write_policy(&policy_path, policy_text, options.force)?;
-    let kept_policy_error = match policy_action {
-        PolicyAction::Kept => policy_error(&policy_path),
-        PolicyAction::Created | PolicyAction::Overwritten => None,
+    let (kept_policy_error, preflight) = match policy_action {
+        PolicyAction::Kept => (policy_error(&policy_path), None),
+        PolicyAction::Created | PolicyAction::Overwritten => {
+            (None, Some(preflight::run(&options.path, &policy_path)))
+        }
     };
     let (gitignore_path, gitignore_added) = update_gitignore(&options.path)?;
     Ok(InitOutcome {
@@ -99,7 +109,15 @@ pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
         gitignore_path,
         gitignore_added,
         hook,
+        preflight,
     })
+}
+
+fn preflight_error(outcome: &InitOutcome) -> Option<&str> {
+    outcome
+        .preflight
+        .as_ref()
+        .and_then(|preflight| preflight.error.as_deref())
 }
 
 /// The policy file `init` manages: the one standard policy file already in `root`,
@@ -424,6 +442,61 @@ fn hook_summary_line(hook: &HookOutcome) -> String {
     }
 }
 
+fn write_incomplete_rule_lines(out: &mut String, preflight: &Preflight) {
+    let _ = writeln!(
+        out,
+        "  ! scan       {} source file(s) scan with this policy, but {} rule(s) cannot run yet; `smells check` reports them as incomplete until this is fixed:",
+        preflight.files,
+        preflight.incomplete_rules.len()
+    );
+    for incomplete in &preflight.incomplete_rules {
+        let _ = writeln!(
+            out,
+            "                 {}: {}",
+            incomplete.rule, incomplete.reason
+        );
+    }
+}
+
+fn write_preflight_lines(out: &mut String, preflight: &Preflight) {
+    for exclusion in &preflight.excluded {
+        let _ = writeln!(
+            out,
+            "  ✓ exclude    added `{}` to exclude_directories: {} {}, so that fixture folder is not scanned",
+            exclusion.directory, exclusion.file, exclusion.reason
+        );
+    }
+    if let Some(pairs) = &preflight.pairs {
+        let _ = writeln!(
+            out,
+            "  ✓ limits     raised limits.maximum_pairs {} -> {}: this repository's largest similarity join needs {} exact comparisons (2x headroom for growth; rules and thresholds are unchanged)",
+            pairs.starter, pairs.limit, pairs.needed
+        );
+    }
+    match &preflight.error {
+        None if preflight.files == 0 => {
+            let _ = writeln!(
+                out,
+                "  ✓ scan       no source files yet; the scan starts once there are some"
+            );
+        }
+        None if preflight.incomplete_rules.is_empty() => {
+            let _ = writeln!(
+                out,
+                "  ✓ scan       {} source file(s) scan cleanly with this policy",
+                preflight.files
+            );
+        }
+        None => write_incomplete_rule_lines(out, preflight),
+        Some(error) => {
+            let _ = writeln!(
+                out,
+                "  ✗ scan       smells cannot scan this repository with this policy: {error}"
+            );
+        }
+    }
+}
+
 pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> String {
     let mut out = format!("smells init ({})\n", outcome.rule_pack);
     match &outcome.kept_policy_error {
@@ -437,6 +510,9 @@ pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> St
                 outcome.policy_path.display()
             );
         }
+    }
+    if let Some(preflight) = &outcome.preflight {
+        write_preflight_lines(&mut out, preflight);
     }
     let _ = writeln!(out, "  ✓ gitignore  {}", gitignore_summary_line(outcome));
     if let Some(hook) = &outcome.hook {
@@ -452,6 +528,13 @@ pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> St
         let _ = writeln!(
             out,
             "  1. smells policy upgrade{path_arg}   # move it to this scanner's rule contracts, keeping your modes and values\n  2. if the error remains, fix it above or rerun `smells init{path_arg} --force` to replace it with the starter policy"
+        );
+        return out;
+    }
+    if preflight_error(outcome).is_some() {
+        let _ = writeln!(
+            out,
+            "  1. fix the ✗ scan error above; `smells check` fails the same way until it is fixed\n  2. smells doctor{path_arg}          # confirm the repository scans, then check its health"
         );
         return out;
     }
@@ -475,6 +558,55 @@ pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_lines_name_every_change_and_never_claim_a_clean_scan_that_is_not() {
+        use preflight::{Exclusion, IncompleteRule, PairSizing};
+        let render = |preflight: Preflight| {
+            let mut out = String::new();
+            write_preflight_lines(&mut out, &preflight);
+            out
+        };
+        let changed = render(Preflight {
+            files: 3,
+            excluded: vec![Exclusion {
+                directory: "snapshots".into(),
+                file: "tests/snapshots/a.rs".into(),
+                reason: "is not UTF-8 text",
+            }],
+            pairs: Some(PairSizing {
+                starter: 100_000,
+                needed: 205_295,
+                limit: 450_000,
+            }),
+            ..Preflight::default()
+        });
+        assert!(changed.contains("✓ exclude    added `snapshots` to exclude_directories: tests/snapshots/a.rs is not UTF-8 text"));
+        assert!(changed.contains("raised limits.maximum_pairs 100000 -> 450000"));
+        assert!(changed.contains("205295 exact comparisons"));
+        assert!(changed.contains("✓ scan       3 source file(s) scan cleanly"));
+
+        assert!(render(Preflight::default()).contains("no source files yet"));
+        let incomplete = render(Preflight {
+            files: 1,
+            incomplete_rules: vec![IncompleteRule {
+                rule: "rust.divergent_change".into(),
+                reason: "Git history is unavailable for built-in collector".into(),
+            }],
+            ..Preflight::default()
+        });
+        assert!(incomplete.contains(
+            "! scan       1 source file(s) scan with this policy, but 1 rule(s) cannot run yet"
+        ));
+        assert!(incomplete.contains("rust.divergent_change: Git history is unavailable"));
+        assert!(!incomplete.contains("cleanly"));
+        let failed = render(Preflight {
+            files: 1,
+            error: Some("src/lib.rs does not parse".into()),
+            ..Preflight::default()
+        });
+        assert!(failed.contains("✗ scan       smells cannot scan this repository with this policy: src/lib.rs does not parse"));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("smells-init-{name}-{}", std::process::id()));

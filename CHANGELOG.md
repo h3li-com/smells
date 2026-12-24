@@ -4,6 +4,50 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- `smells init` now runs the starter policy it writes before reporting success
+  (`✓ scan N source file(s) scan cleanly with this policy`).
+  - It raises `limits.maximum_pairs` when this repository's largest similarity join
+    needs more exact comparisons than the starter allows: to twice the measured need,
+    rounded up to 50,000, and it says so. That keeps large repositories (nushell,
+    SQLAlchemy, TypeORM, Drizzle) from failing every commit after setup. The limit
+    bounds scan cost only; no rule, mode or threshold changes.
+  - It adds a fixture folder (`snapshots`, `fixtures`, `testdata`, `__snapshots__`,
+    ...) to `exclude_directories` when a file in it is not UTF-8 text or does not
+    parse, and names that file.
+  - Any other capture failure or unparsable source stops `init` with `✗ scan`, the
+    file and the fix, and exit code 2, instead of a ✓ that every later scan
+    contradicts. An existing policy that `init` keeps is not changed.
+  - When a rule cannot run, such as the history rules in a repository without Git
+    history, `init` prints `! scan` and names each rule with the reason instead of
+    `✓ ... scan cleanly`; `smells check` reports those rules as incomplete.
+- Scoped staged scans (`check --staged --policy backend/quality-policy.json`, the
+  subproject hook) print paths relative to the repository root
+  (`backend/alembic/env.py:141:1`) and symbols (`backend/alembic/env.py::run`) in
+  the hook summary and the Finding Log, and a legacy finding still counts as legacy
+  there. The JSON report and `--format table` keep paths relative to the policy's
+  `scope`.
+- The hook's burn-rate line is labelled `Lifetime burn rate` (or `Lifetime burn rate
+  if this commit landed`), so its since-adoption totals no longer read as this
+  commit's verdict. When the codebase changed size, doctor's trend line adds file
+  counts and blocker density (`files 300 -> 1400, blockers per 100 files 3.0 -> 3.1`),
+  and `doctor --format json` adds `base_files` and `current_files` to each burndown.
+- `smells policy upgrade` lists the rules it keeps at a weaker mode than the current
+  starter policy (for example `rust.duplicate_functions (report)` on a v0.6.0 policy).
+  It prints the note even when the policy already matches the current contracts.
+  This is informational only: the upgrade still never changes a mode.
+- Faster scans on large Rust repositories. Migration inference checks for Refinery
+  and SeaORM markers before it lexes a crate and compiles its regexes once, so a cold
+  nushell scan drops from about 102 s to 24 s with identical findings. Staged and
+  reference captures read blobs through one `git cat-file --batch` process instead of
+  one process per file, so the nushell hook drops from about 283 s to 39 s. A
+  malformed batch response fails the scan closed.
+- The hook's skip notice names the policy's folder for a subproject hook
+  ("nothing is staged under backend/, the folder this policy scans") and says
+  "nothing is staged" for an empty commit, instead of "none of the 0 staged change(s)".
+- The `--base`/`--staged` verdict line says "legacy blocking smell(s)" and now ends with
+  the review and ignored totals, with CRAP estimates kept apart as in the plain verdict,
+  so it agrees with the burn-rate line printed under it.
+
 - The pre-commit hook (`smells check --staged --base HEAD`, default output) skips the
   scan when no staged change inside the policy's folder touches a file the scan reads:
   a scanned source (inline `smells: ignore` markers live there), a captured manifest,

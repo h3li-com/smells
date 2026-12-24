@@ -4563,7 +4563,7 @@ fn pre_commit_and_doctor_track_repo_maturation_across_commits() {
     assert_eq!(staged_paydown.status.code(), Some(0), "{staged_paydown:?}");
     let paydown_stdout = String::from_utf8(staged_paydown.stdout).unwrap();
     assert!(
-        paydown_stdout.contains("Burn rate (since adoption "),
+        paydown_stdout.contains("Lifetime burn rate (since adoption "),
         "{paydown_stdout}"
     );
     assert!(
@@ -4916,7 +4916,7 @@ fn subproject_staged_scan_reads_only_the_policy_folder_like_check_path() {
         summary(&staged)
     );
     let staged_text = String::from_utf8_lossy(&staged.stdout);
-    assert!(staged_text.contains("| app.py:5:1 "), "{staged_text}");
+    assert!(staged_text.contains("| api/app.py:5:1 "), "{staged_text}");
     assert!(!staged_text.contains("gen.py"), "{staged_text}");
 
     // Coverage resolves against the policy folder too: an absolute `SF:` path only
@@ -4959,6 +4959,72 @@ fn subproject_staged_scan_reads_only_the_policy_folder_like_check_path() {
 }
 
 #[test]
+fn subproject_hook_paths_start_at_the_repository_root_and_keep_legacy_review_legacy() {
+    let dir = std::env::temp_dir().join(format!(
+        "smells-monorepo-legacy-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("backend/src")).unwrap();
+    fs::write(
+        dir.join("backend/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let branches: String = (1..=6)
+        .map(|n| format!("    if a > {n} {{ r += 1; }}\n"))
+        .collect();
+    let legacy = format!("pub fn big(a: i32) -> i32 {{\n    let mut r = 0;\n{branches}    r\n}}\n");
+    fs::write(dir.join("backend/src/lib.rs"), &legacy).unwrap();
+    let workspace = Workspace { path: dir };
+    workspace.git(&["init", "--quiet"]);
+    workspace.git(&["config", "user.email", "mono@example.com"]);
+    workspace.git(&["config", "user.name", "Mono"]);
+    assert_eq!(
+        workspace
+            .command(&["init", "--path", "backend"])
+            .status
+            .code(),
+        Some(0)
+    );
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "-q", "-m", "adopt"]);
+    fs::write(
+        workspace.path.join("backend/src/lib.rs"),
+        format!("{legacy}pub fn small() -> i32 {{ 1 }}\n"),
+    )
+    .unwrap();
+    workspace.git(&["add", "-A"]);
+    let policy = "backend/quality-policy.json";
+    let hook = workspace.command(&["check", "--staged", "--base", "HEAD", "--policy", policy]);
+    let hook_text = String::from_utf8_lossy(&hook.stdout);
+    assert_eq!(hook.status.code(), Some(0), "{hook_text}");
+    assert!(hook_text.contains("legacy_review: 1"), "{hook_text}");
+    // The legacy review finding stays out of the Issue Index after relocation.
+    let log = fs::read_to_string(workspace.path.join("smells-findings.log")).unwrap();
+    let index = log.split("\nIssue Index\n").nth(1).unwrap();
+    assert!(!index.contains("F0"), "{log}");
+
+    // Without --base the same finding is new, and its path starts at the root.
+    let plain = workspace.command(&["check", "--staged", "--policy", policy]);
+    let log = fs::read_to_string(workspace.path.join("smells-findings.log")).unwrap();
+    assert!(plain.status.success(), "{log}");
+    assert!(log.contains("backend/src/lib.rs:1:"), "{log}");
+    assert!(log.contains("backend/src/lib.rs::big"), "{log}");
+
+    // The JSON report and the plain table keep paths relative to the scanned folder.
+    let table = workspace.command(&["check", "--staged", "--policy", policy, "--format", "table"]);
+    let table_text = String::from_utf8_lossy(&table.stdout);
+    assert!(table_text.contains("| src/lib.rs:1:"), "{table_text}");
+    assert!(!table_text.contains("backend/src/lib.rs"), "{table_text}");
+    let json = workspace.command(&["check", "--staged", "--policy", policy, "--format", "json"]);
+    let json_text = String::from_utf8_lossy(&json.stdout);
+    assert!(json_text.contains("\"path\":\"src/lib.rs\""), "{json_text}");
+    assert!(!json_text.contains("backend/src/lib.rs"), "{json_text}");
+}
+
+#[test]
 fn policy_upgrade_reports_writes_and_then_finds_nothing_to_change() {
     let workspace = Workspace::new("pub fn kept() {}\n");
     workspace.modify("/rules/rust.divergent_change/version", json!(2));
@@ -4993,6 +5059,24 @@ fn policy_upgrade_reports_writes_and_then_finds_nothing_to_change() {
     let shown = String::from_utf8_lossy(&again.stdout);
     assert_eq!(again.status.code(), Some(0), "{shown}");
     assert!(shown.contains("already matches"), "{shown}");
+    assert!(!shown.contains("Note:"), "{shown}");
+
+    // A current policy still hears which rules it keeps weaker than the starter.
+    workspace.modify("/rules/rust.function_lines/mode", json!("report"));
+    let kept = fs::read_to_string(workspace.path.join("quality-policy.json")).unwrap();
+    let noted = workspace.command(&["policy", "upgrade"]);
+    let shown = String::from_utf8_lossy(&noted.stdout);
+    assert_eq!(noted.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("already matches"), "{shown}");
+    assert!(
+        shown.contains("your policy keeps the mode you chose: rust.function_lines (report)."),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path.join("quality-policy.json")).unwrap(),
+        kept,
+        "the note never changes a mode"
+    );
 }
 
 #[test]
@@ -5125,13 +5209,19 @@ fn subproject_hook_skips_changes_outside_its_folder_but_scans_its_own_sources() 
             "HEAD",
         ])
     };
+    let empty = hook();
+    assert_eq!(empty.status.code(), Some(0), "{empty:?}");
+    assert!(
+        String::from_utf8_lossy(&empty.stdout).contains("scan skipped: nothing is staged, so"),
+        "an empty commit says nothing is staged at all: {empty:?}"
+    );
     workspace.source("src/lib.rs", "pub fn root() {}\npub fn more() {}\n");
     workspace.git(&["add", "-A"]);
     let outside = hook();
     assert_eq!(outside.status.code(), Some(0), "{outside:?}");
     assert!(
-        String::from_utf8_lossy(&outside.stdout).contains("scan skipped"),
-        "a source outside api/ is not this policy's scope: {outside:?}"
+        String::from_utf8_lossy(&outside.stdout).contains("nothing is staged under api/"),
+        "a source outside api/ is not this policy's scope, and the notice says so: {outside:?}"
     );
     workspace.source("api/src/lib.rs", "pub fn api() -> u8 { 2 }\n");
     workspace.git(&["add", "-A"]);

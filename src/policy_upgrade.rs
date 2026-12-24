@@ -18,6 +18,15 @@ use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 pub(crate) struct Upgrade {
     pub text: String,
     pub changes: Vec<String>,
+    /// Rules whose kept mode is weaker than the current starter's, as
+    /// `rule (mode)`. Informational: the upgrade never changes a team's mode.
+    pub weaker_than_starter: Vec<String>,
+}
+
+/// Only the mode of a policy entry, whatever version its parameters follow.
+#[derive(Deserialize)]
+struct EntryMode {
+    mode: Mode,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +69,7 @@ pub(crate) fn run(policy_path: &Path, dry_run: bool) -> Result<u8, String> {
     let shown = policy_path.display();
     if upgrade.changes.is_empty() {
         println!("✓ {shown} already matches the bundled rule contracts; nothing to upgrade");
+        print_weaker_than_starter_note(&upgrade.weaker_than_starter);
         return Ok(0);
     }
     let verb = if dry_run { "Would upgrade" } else { "Upgraded" };
@@ -67,6 +77,7 @@ pub(crate) fn run(policy_path: &Path, dry_run: bool) -> Result<u8, String> {
     for change in &upgrade.changes {
         println!("  - {change}");
     }
+    print_weaker_than_starter_note(&upgrade.weaker_than_starter);
     if dry_run {
         println!("Run `smells policy upgrade` without --dry-run to write these changes.");
         return Ok(1);
@@ -75,6 +86,22 @@ pub(crate) fn run(policy_path: &Path, dry_run: bool) -> Result<u8, String> {
         .map_err(|error| format!("cannot write {shown}: {error}"))?;
     println!("Modes and parameter values you set were kept. Review the diff, then commit it.");
     Ok(0)
+}
+
+/// Informational only: names kept rules the current starter makes `required`.
+fn print_weaker_than_starter_note(rules: &[String]) {
+    if let Some(note) = weaker_than_starter_note(rules) {
+        println!("{note}");
+    }
+}
+
+fn weaker_than_starter_note(rules: &[String]) -> Option<String> {
+    (!rules.is_empty()).then(|| {
+        format!(
+            "Note: the current starter policy makes these rules `required`; your policy keeps the mode you chose: {}. Set them to \"required\" to block on them; the upgrade never changes a mode.",
+            rules.join(", ")
+        )
+    })
 }
 
 pub(crate) fn upgrade(text: &str) -> Result<Upgrade, String> {
@@ -91,7 +118,30 @@ pub(crate) fn upgrade(text: &str) -> Result<Upgrade, String> {
     Ok(Upgrade {
         text: upgraded,
         changes,
+        weaker_than_starter: weaker_than_starter(&registry, &entries, &starter),
     })
+}
+
+/// Kept rules the current starter makes `required` while the policy does not.
+fn weaker_than_starter(
+    registry: &Registry,
+    entries: &BTreeMap<String, &RawValue>,
+    starter: &BTreeMap<String, RawSelection>,
+) -> Vec<String> {
+    registry
+        .rules
+        .iter()
+        .filter(|rule| {
+            starter
+                .get(&rule.id)
+                .is_some_and(|s| s.mode == Mode::Required)
+        })
+        .filter_map(|rule| {
+            let entry = serde_json::from_str::<EntryMode>(entries.get(&rule.id)?.get()).ok()?;
+            (entry.mode != Mode::Required)
+                .then(|| format!("{} ({})", rule.id, mode_name(entry.mode)))
+        })
+        .collect()
 }
 
 /// Every in-place edit: the scanner pin, drifted rules and removed rules.
@@ -418,6 +468,31 @@ mod tests {
         assert!(upgrade.changes.is_empty());
         assert_eq!(upgrade.text, COMPACT);
         assert!(super::upgrade(PRETTY).unwrap().changes.is_empty());
+    }
+
+    #[test]
+    fn rules_kept_weaker_than_the_starter_are_noted_but_unchanged() {
+        assert!(upgrade(COMPACT).unwrap().weaker_than_starter.is_empty());
+        let relaxed = with(
+            COMPACT,
+            "\"rust.duplicate_functions\": {\"version\":1,\"mode\":\"required\"",
+            "\"rust.duplicate_functions\": {\"version\":1,\"mode\":\"report\"",
+        );
+        let relaxed = with(
+            &relaxed,
+            &format!("\"scanner_version\": \"{}\"", env!("CARGO_PKG_VERSION")),
+            "\"scanner_version\": \"0.6.0\"",
+        );
+        let upgrade = upgrade(&relaxed).unwrap();
+        assert_eq!(
+            upgrade.weaker_than_starter,
+            vec!["rust.duplicate_functions (report)".to_string()]
+        );
+        assert!(
+            upgrade
+                .text
+                .contains("\"rust.duplicate_functions\": {\"version\":1,\"mode\":\"report\"")
+        );
     }
 
     #[test]
