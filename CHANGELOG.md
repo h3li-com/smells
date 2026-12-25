@@ -4,6 +4,8 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-25
+
 - CLI UI & DevX polish across all commands:
   - Added `--flag=value` parsing for every value option (e.g.
     `--smell=long-method`, `--category=bloaters`, `--path=services/api`),
@@ -164,9 +166,6 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
   recorded history that disagrees with the ledger.
 - Burn-rate ETAs past 1000 commits now read `over 1000 commits to 0 review at this
   pace` instead of a falsely precise count such as `~28645 commits`.
-
-## 0.7.0 - 2026-12-18
-
 - Add lifetime repo-maturation burn rate across pre-commit hooks, `smells check`,
   `smells-findings.log`, and `smells doctor`:
   - Records compact commit-indexed telemetry snapshots in `.git/smells/burn-rate.jsonl`
