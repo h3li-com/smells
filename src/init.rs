@@ -65,9 +65,9 @@ pub(crate) struct InitOutcome {
     pub preflight: Option<Preflight>,
 }
 
-pub(crate) fn run(options: &InitOptions) -> Result<u8, String> {
+pub(crate) fn run(options: &InitOptions, color: bool) -> Result<u8, String> {
     let outcome = apply(options)?;
-    print!("{}", format_outcome(&outcome, options));
+    print!("{}", format_outcome_styled(&outcome, options, color));
     Ok(
         if outcome.kept_policy_error.is_some() || preflight_error(&outcome).is_some() {
             2
@@ -457,49 +457,73 @@ fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn policy_summary_line(outcome: &InitOutcome) -> String {
-    match outcome.policy_action {
-        PolicyAction::Created => format!("wrote {}", outcome.policy_path.display()),
-        PolicyAction::Overwritten => {
-            format!("overwrote {} (--force)", outcome.policy_path.display())
-        }
-        PolicyAction::Kept => format!(
-            "kept existing {} (pass --force to overwrite)",
-            outcome.policy_path.display()
-        ),
-    }
-}
-
-fn gitignore_summary_line(outcome: &InitOutcome) -> String {
-    if outcome.gitignore_added.is_empty() {
-        format!(
-            "{} already ignores smells artifacts",
-            outcome.gitignore_path.display()
-        )
+fn paint_init(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
     } else {
-        format!(
-            "added {} to {}",
-            outcome.gitignore_added.join(", "),
-            outcome.gitignore_path.display()
-        )
+        text.to_string()
     }
 }
 
-fn hook_summary_line(hook: &HookOutcome) -> String {
+/// Renders `path` relative to `base` (canonicalizing both when possible) so
+/// `smells init` shows `.gitignore` / `.git/hooks/pre-commit` instead of long absolute paths.
+fn display_path(path: &Path, base: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(base)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    if let (Ok(canon_path), Ok(canon_base)) = (fs::canonicalize(path), fs::canonicalize(base))
+        && let Ok(rel) = canon_path.strip_prefix(&canon_base)
+        && !rel.as_os_str().is_empty()
+    {
+        return rel.display().to_string();
+    }
+    path.display().to_string()
+}
+
+fn init_row(color: bool, badge: &str, badge_code: &str, label: &str, detail: &str) -> String {
+    format!(
+        "  {} {:<10} {detail}",
+        paint_init(color, badge_code, badge),
+        label,
+    )
+}
+
+fn policy_summary_line(outcome: &InitOutcome, base: &Path) -> String {
+    let shown = display_path(&outcome.policy_path, base);
+    match outcome.policy_action {
+        PolicyAction::Created => format!("wrote {shown}"),
+        PolicyAction::Overwritten => format!("overwrote {shown} (--force)"),
+        PolicyAction::Kept => format!("kept existing {shown} (pass --force to overwrite)"),
+    }
+}
+
+fn gitignore_summary_line(outcome: &InitOutcome, base: &Path) -> String {
+    let shown = display_path(&outcome.gitignore_path, base);
+    if outcome.gitignore_added.is_empty() {
+        format!("{shown} already ignores smells artifacts")
+    } else {
+        format!("added {} to {shown}", outcome.gitignore_added.join(", "))
+    }
+}
+
+fn hook_summary_line(hook: &HookOutcome, base: &Path) -> String {
+    let shown = display_path(&hook.path, base);
     match hook.action {
-        HookAction::Created => format!("installed {} ({})", hook.path.display(), hook.command),
-        HookAction::Appended => format!("appended `{}` to {}", hook.command, hook.path.display()),
-        HookAction::AlreadyConfigured => format!("{} already runs smells", hook.path.display()),
+        HookAction::Created => format!("installed {shown} ({})", hook.command),
+        HookAction::Appended => format!("appended `{}` to {shown}", hook.command),
+        HookAction::AlreadyConfigured => format!("{shown} already runs smells"),
     }
 }
 
-fn write_incomplete_rule_lines(out: &mut String, preflight: &Preflight) {
-    let _ = writeln!(
-        out,
-        "  ! scan       {} source file(s) scan with this policy, but {} rule(s) cannot run yet; `smells check` reports them as incomplete until this is fixed:",
+fn write_incomplete_rule_lines(out: &mut String, preflight: &Preflight, color: bool) {
+    let detail = format!(
+        "{} source file(s) scan with this policy, but {} rule(s) cannot run yet; `smells check` reports them as incomplete until this is fixed:",
         preflight.files,
         preflight.incomplete_rules.len()
     );
+    let _ = writeln!(out, "{}", init_row(color, "!", "33", "scan", &detail));
     for incomplete in &preflight.incomplete_rules {
         let _ = writeln!(
             out,
@@ -509,102 +533,166 @@ fn write_incomplete_rule_lines(out: &mut String, preflight: &Preflight) {
     }
 }
 
-fn write_preflight_lines(out: &mut String, preflight: &Preflight) {
+fn write_preflight_lines(out: &mut String, preflight: &Preflight, color: bool) {
     for exclusion in &preflight.excluded {
-        let _ = writeln!(
-            out,
-            "  ✓ exclude    added `{}` to exclude_directories: {} {}, so that fixture folder is not scanned",
+        let detail = format!(
+            "added `{}` to exclude_directories: {} {}, so that fixture folder is not scanned",
             exclusion.directory, exclusion.file, exclusion.reason
         );
+        let _ = writeln!(out, "{}", init_row(color, "✓", "32", "exclude", &detail));
     }
     if let Some(pairs) = &preflight.pairs {
-        let _ = writeln!(
-            out,
-            "  ✓ limits     raised limits.maximum_pairs {} -> {}: this repository's largest similarity join needs {} exact comparisons (2x headroom for growth; rules and thresholds are unchanged)",
+        let detail = format!(
+            "raised limits.maximum_pairs {} -> {}: this repository's largest similarity join needs {} exact comparisons (2x headroom for growth; rules and thresholds are unchanged)",
             pairs.starter, pairs.limit, pairs.needed
         );
+        let _ = writeln!(out, "{}", init_row(color, "✓", "32", "limits", &detail));
     }
     match &preflight.error {
         None if preflight.files == 0 => {
             let _ = writeln!(
                 out,
-                "  ✓ scan       no source files yet; the scan starts once there are some"
+                "{}",
+                init_row(
+                    color,
+                    "✓",
+                    "32",
+                    "scan",
+                    "no source files yet; the scan starts once there are some"
+                )
             );
         }
         None if preflight.incomplete_rules.is_empty() => {
-            let _ = writeln!(
-                out,
-                "  ✓ scan       {} source file(s) scan cleanly with this policy",
+            let detail = format!(
+                "{} source file(s) scan cleanly with this policy",
                 preflight.files
             );
+            let _ = writeln!(out, "{}", init_row(color, "✓", "32", "scan", &detail));
         }
-        None => write_incomplete_rule_lines(out, preflight),
+        None => write_incomplete_rule_lines(out, preflight, color),
         Some(error) => {
-            let _ = writeln!(
-                out,
-                "  ✗ scan       smells cannot scan this repository with this policy: {error}"
-            );
+            let detail = format!("smells cannot scan this repository with this policy: {error}");
+            let _ = writeln!(out, "{}", init_row(color, "✗", "31", "scan", &detail));
         }
     }
 }
 
+fn write_aligned_steps(out: &mut String, steps: &[(String, &str)], color: bool) {
+    let width = steps.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0);
+    for (index, (cmd, comment)) in steps.iter().enumerate() {
+        let padding = " ".repeat(width.saturating_sub(cmd.len()) + 2);
+        let _ = writeln!(
+            out,
+            "  {}. {cmd}{padding}{}",
+            index + 1,
+            paint_init(color, "2", &format!("# {comment}")),
+        );
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> String {
-    let mut out = format!("smells init ({})\n", outcome.rule_pack);
+    format_outcome_styled(outcome, options, false)
+}
+
+pub(crate) fn format_outcome_styled(
+    outcome: &InitOutcome,
+    options: &InitOptions,
+    color: bool,
+) -> String {
+    let base = input::repository_root_of(&options.path).unwrap_or_else(|_| options.path.clone());
+    let mut out = format!(
+        "{}\n",
+        paint_init(
+            color,
+            "1;36",
+            &format!("smells init ({})", outcome.rule_pack)
+        )
+    );
     match &outcome.kept_policy_error {
         None => {
-            let _ = writeln!(out, "  ✓ policy     {}", policy_summary_line(outcome));
+            let detail = policy_summary_line(outcome, &base);
+            let _ = writeln!(out, "{}", init_row(color, "✓", "32", "policy", &detail));
         }
         Some(error) => {
-            let _ = writeln!(
-                out,
-                "  ✗ policy     kept existing {}, but smells cannot use it: {error}",
-                outcome.policy_path.display()
+            let detail = format!(
+                "kept existing {}, but smells cannot use it: {error}",
+                display_path(&outcome.policy_path, &base)
             );
+            let _ = writeln!(out, "{}", init_row(color, "✗", "31", "policy", &detail));
         }
     }
     if let Some(preflight) = &outcome.preflight {
-        write_preflight_lines(&mut out, preflight);
+        write_preflight_lines(&mut out, preflight, color);
     }
-    let _ = writeln!(out, "  ✓ gitignore  {}", gitignore_summary_line(outcome));
+    let gitignore_detail = gitignore_summary_line(outcome, &base);
+    let _ = writeln!(
+        out,
+        "{}",
+        init_row(color, "✓", "32", "gitignore", &gitignore_detail)
+    );
     if let Some(hook) = &outcome.hook {
-        let _ = writeln!(out, "  ✓ hook       {}", hook_summary_line(hook));
+        let hook_detail = hook_summary_line(hook, &base);
+        let _ = writeln!(out, "{}", init_row(color, "✓", "32", "hook", &hook_detail));
     }
+    append_init_next_steps(&mut out, outcome, options, color);
+    out
+}
+
+fn append_init_next_steps(
+    out: &mut String,
+    outcome: &InitOutcome,
+    options: &InitOptions,
+    color: bool,
+) {
     let path_arg = if options.path == Path::new(".") {
         String::new()
     } else {
         format!(" --path {}", doctor::shell_path(&options.path))
     };
-    out.push_str("\nNext steps\n");
+    let _ = writeln!(out, "\n{}", paint_init(color, "1", "Next steps"));
     if outcome.kept_policy_error.is_some() {
         let _ = writeln!(
             out,
-            "  1. smells policy upgrade{path_arg}   # move it to this scanner's rule contracts, keeping your modes and values\n  2. if the error remains, fix it above or rerun `smells init{path_arg} --force` to replace it with the starter policy"
+            "  1. smells policy upgrade{path_arg}   {}\n  2. if the error remains, fix it above or rerun `smells init{path_arg} --force` to replace it with the starter policy",
+            paint_init(
+                color,
+                "2",
+                "# move it to this scanner's rule contracts, keeping your modes and values"
+            )
         );
-        return out;
+        return;
     }
     if preflight_error(outcome).is_some() {
         let _ = writeln!(
             out,
-            "  1. fix the ✗ scan error above; `smells check` fails the same way until it is fixed\n  2. smells doctor{path_arg}          # confirm the repository scans, then check its health"
+            "  1. fix the ✗ scan error above; `smells check` fails the same way until it is fixed\n  2. smells doctor{path_arg}          {}",
+            paint_init(
+                color,
+                "2",
+                "# confirm the repository scans, then check its health"
+            )
         );
-        return out;
+        return;
     }
     let filter_args = selection_flags(&options.selection);
-    let _ = writeln!(
-        out,
-        "  1. smells doctor{path_arg}{filter_args}          # check codebase health and smell burn rate"
-    );
-    let _ = writeln!(
-        out,
-        "  2. smells check{path_arg}{filter_args}           # run the full scan and write smells-findings.log"
-    );
+    let mut steps = vec![
+        (
+            format!("smells doctor{path_arg}{filter_args}"),
+            "check codebase health and smell burn rate",
+        ),
+        (
+            format!("smells check{path_arg}{filter_args}"),
+            "run the full scan and write smells-findings.log",
+        ),
+    ];
     if outcome.hook.is_none() {
-        let _ = writeln!(
-            out,
-            "  3. smells init{path_arg} --hook     # install a pre-commit hook that blocks only new smells"
-        );
+        steps.push((
+            format!("smells init{path_arg} --hook"),
+            "install a pre-commit hook that blocks only new smells",
+        ));
     }
-    out
+    write_aligned_steps(out, &steps, color);
 }
 
 #[cfg(test)]
@@ -616,7 +704,7 @@ mod tests {
         use preflight::{Exclusion, IncompleteRule, PairSizing};
         let render = |preflight: Preflight| {
             let mut out = String::new();
-            write_preflight_lines(&mut out, &preflight);
+            write_preflight_lines(&mut out, &preflight, false);
             out
         };
         let changed = render(Preflight {
@@ -901,10 +989,13 @@ mod tests {
 
         // Calling run directly returns Ok(0).
         assert_eq!(
-            run(&InitOptions {
-                path: dir.clone(),
-                ..InitOptions::default()
-            }),
+            run(
+                &InitOptions {
+                    path: dir.clone(),
+                    ..InitOptions::default()
+                },
+                false,
+            ),
             Ok(0)
         );
 
@@ -1164,6 +1255,25 @@ mod tests {
         let summary = format_outcome(&created, &opts);
         assert!(summary.contains("smells doctor --path "), "{summary}");
         assert!(summary.contains(" --bloaters"), "{summary}");
+        let colored = format_outcome_styled(&created, &opts, true);
+        assert!(
+            colored.contains("\x1b[1;36msmells init (rust-v1)\x1b[0m"),
+            "{colored}"
+        );
+        assert!(colored.contains("\x1b[32m✓\x1b[0m"), "{colored}");
+        assert!(colored.contains("wrote quality-policy.json"), "{colored}");
+        assert!(
+            colored.contains("installed .git/hooks/pre-commit"),
+            "{colored}"
+        );
+        assert_eq!(
+            display_path(Path::new("/outside/file.json"), Path::new("/repo")),
+            "/outside/file.json"
+        );
+        assert_eq!(
+            display_path(Path::new("/repo"), Path::new("/repo")),
+            "/repo"
+        );
 
         // Rerunning with the same filter is idempotent.
         let again = apply(&opts).unwrap();
