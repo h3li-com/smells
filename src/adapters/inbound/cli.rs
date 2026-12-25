@@ -1,5 +1,6 @@
 use std::{
-    fmt, fs,
+    fmt::{self, Write as _},
+    fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
@@ -18,20 +19,72 @@ use crate::{
 const HELP_OVERVIEW: &str = "\
 smells — deterministic code-smell scanner for Rust, Python, and TypeScript
 
+What is smells?
+  smells is an offline, zero-LLM static analyzer implementing all 23 canonical
+  Refactoring Guru code smells across 5 categories. It inspects source ASTs,
+  Git history, and optional LCOV coverage against a versioned quality-policy.json.
+  Humans get concise, structured terminal output; coding agents get a complete,
+  lossless smells-findings.log with exact file:line:col locations and guidance.
+
 Quick start:
   1. smells init --hook     Create quality-policy.json, update .gitignore, install pre-commit hook
-  2. smells doctor          See codebase health score, all 23 smells, hotspots, and smell burn rate
-  3. smells check           Scan the repo and write the lossless Finding Log (smells-findings.log)
+  2. smells doctor          See codebase health score, all 23 smells, hotspots, and burn rate
+  3. smells check           Run the gate and write the lossless Finding Log (smells-findings.log)
 
 Commands:
-  smells init               Set up a starter policy, .gitignore entries, and optional pre-commit hook
-  smells doctor             Health check, governance preflight, category scorecard, and burn rate
-  smells check              Scan files or staged changes against quality-policy.json
-  smells policy show        Print the resolved policy rules, modes, and ignore guidance
-  smells policy upgrade     Move the policy to this scanner's rule contracts, keeping your modes and values
+  smells init               Set up quality-policy.json, .gitignore, and optional pre-commit hook
+  smells doctor             Read-only health scorecard, governance preflight, and burn rate
+  smells check              Enforce quality-policy.json on the repo or staged changes
+  smells policy show        Print resolved rules, active modes, and when-to-ignore guidance
+  smells policy upgrade     Update policy rule contracts to this scanner, keeping modes & thresholds
   smells contracts validate Validate quality-policy.json against the bundled rule-pack contract
   smells rules              Print the full rule-pack registry JSON
   smells --version          Print the scanner version
+
+smells doctor vs. smells check:
+  smells doctor  Read-only diagnostic (exits 0 unless setup/scan errors occur). Shows your
+                 0-100 health score, governance checks, category scorecard, top hotspot files,
+                 and burndown / maturation trends — works even before creating a policy file.
+  smells check   Enforcement gate (exits 1 on blocking smells). Writes smells-findings.log for
+                 agents and prints a scannable verdict, lifetime burn rate, and top blockers.
+                 Pass --base REF (or --staged --base HEAD) to ratchet only new/worsened smells.
+
+The 5 smell categories and 23 canonical smells:
+  Bloaters (--bloaters)
+    long-method, large-class, primitive-obsession, long-parameter-list, data-clumps
+  Object-Orientation Abusers (--oo-abusers | --object-orientation-abusers)
+    alternative-classes-with-different-interfaces, refused-bequest, switch-statements,
+    temporary-field
+  Change Preventers (--change-preventers)
+    divergent-change, parallel-inheritance-hierarchies, shotgun-surgery
+  Dispensables (--dispensables)
+    comments, duplicate-code, data-class, dead-code, lazy-class, speculative-generality
+  Couplers (--couplers)
+    feature-envy, inappropriate-intimacy, incomplete-library-class, message-chains, middle-man
+
+Filtering by category or smell (works with doctor, check, policy show, and init --hook):
+  --bloaters | --oo-abusers | --change-preventers | --dispensables | --couplers
+  --category NAME           Filter to one or more categories (repeatable)
+  --smell NAME              Filter to one or more canonical smell IDs (repeatable)
+  Examples:
+    smells doctor --bloaters
+    smells check --bloaters --couplers
+    smells check --smell long-method --smell duplicate-code
+    smells init --hook --bloaters
+
+Anatomy of a finding & the Finding Log (smells-findings.log):
+  F000001 | blocking | rust.function_lines | src/app.rs:42:1 — Long Method (`run`: function lines 142, matches > 100)
+  - ID & severity: F000001 (blocking = mode required, review = mode report, ignored = suppressed), E000001 (error)
+  - Rule & location: rule ID from quality-policy.json + exact path:line:column
+  - Evidence: symbol name, measured metric value vs. policy threshold
+  - Lifetime burn rate: debt trajectory (blockers, review, pace, ETA) since adoption/baseline
+  - Finding Log: starts with an Issue Index pointing to full detail blocks (source excerpt,
+    evidence payload, and when-to-ignore guidance) so agents never miss context
+
+Pre-commit hook (smells init --hook):
+  Installs .git/hooks/pre-commit running `smells check --staged [filters] --base HEAD`.
+  Blocks only newly introduced or worsened smells (never legacy debt) and skips instantly
+  when staged changes do not touch scanned source files, manifests, migrations, or the policy.
 
 Exit codes:
   0  Clean or only non-blocking review signals
@@ -41,12 +94,12 @@ Exit codes:
 Run `smells <command> --help` for options and examples.";
 
 const HELP_INIT: &str = "\
-smells init [--path DIR] [--rule-pack rust-v1|python-v1|typescript-v1] [--hook] [--force]
+smells init [--path DIR] [--rule-pack rust-v1|python-v1|typescript-v1] [--hook] [--force] [category/smell filters]
 
 Offline one-command setup for a repository:
   - Writes quality-policy.json from the embedded starter policy for the detected language
   - Adds smells-findings.log, smells-report.json, and lcov.info to .gitignore
-  - With --hook, installs a Git pre-commit hook running `smells check --staged --base HEAD`
+  - With --hook, installs a Git pre-commit hook running `smells check --staged [filters] --base HEAD`
     (blocks only newly introduced smells; never fails on legacy debt)
 
 Options:
@@ -55,16 +108,23 @@ Options:
   --hook              Install or verify .git/hooks/pre-commit
   --force             Overwrite an existing quality-policy.json or append to an existing hook
 
+Category & smell filters (require --hook; written into .git/hooks/pre-commit):
+  --bloaters | --oo-abusers | --object-orientation-abusers | --change-preventers | --dispensables | --couplers
+  --category NAME     Filter hook to a category (repeatable)
+  --smell NAME        Filter hook to a canonical smell ID (repeatable)
+
 Examples:
   smells init --hook
+  smells init --hook --bloaters
+  smells init --hook --smell long-method --smell long-parameter-list
   smells init --path services/api --rule-pack python-v1 --hook";
 
 const HELP_DOCTOR: &str = "\
-smells doctor [--path DIR] [--policy FILE] [--coverage LCOV] [--base REF] [--no-prompt] [--format table|json]
+smells doctor [--path DIR] [--policy FILE] [--coverage LCOV] [--base REF] [--no-prompt] [--format table|json] [category/smell filters]
 
 Read-only health check and governance preflight:
   - Checks policy, LCOV coverage, Git history, suppressions, AGENTS.md, CODEOWNERS, .gitignore, pre-commit hook
-  - Scores codebase health (0-100) across all 5 smell categories (showing active and clean smells)
+  - Scores codebase health (0-100) across all 5 smell categories (or only the filtered categories/smells)
   - Tracks smell burn rate against --base, origin/main, or a recent historical checkpoint
 
 Options:
@@ -75,18 +135,26 @@ Options:
   --no-prompt         Skip interactive coverage-generation offer (or set SMELLS_NO_PROMPT=1)
   --format table|json Output format (default: table)
 
+Category & smell filters:
+  --bloaters | --oo-abusers | --object-orientation-abusers | --change-preventers | --dispensables | --couplers
+  --category NAME     Filter to a smell category (repeatable)
+  --smell NAME        Filter to a canonical smell ID (repeatable)
+  --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME
+
 Examples:
   smells doctor
+  smells doctor --bloaters
+  smells doctor --smell long-method --smell feature-envy
   smells doctor --base origin/main
   smells doctor --coverage lcov.info --format json";
 
 const HELP_CHECK: &str = "\
-smells check [--path DIR | --staged] [--policy FILE] [--base REF] [--evidence FILE] [--coverage LCOV] [--no-prompt] [--format table|json] [--report FILE] [--log FILE] [policy group selectors]
+smells check [--path DIR | --staged] [--policy FILE] [--base REF] [--evidence FILE] [--coverage LCOV] [--no-prompt] [--format table|json] [--report FILE] [--log FILE] [category/smell filters]
 
 Scan source code against quality-policy.json.
   - Defaults to --path . and quality-policy.json in that directory.
   - Without --format, writes the complete lossless Finding Log for agents to smells-findings.log
-    and prints a concise human verdict summary to stdout.
+    and prints a structured verdict, lifetime burn rate, and top blocking findings to stdout.
   - With --base REF (or --staged --base HEAD), ratchets against the base commit so only new
     or worsened blocking smells fail the check while legacy debt stays non-blocking.
   - The hook form, --staged --base HEAD with the default output, skips the scan when no
@@ -94,7 +162,10 @@ Scan source code against quality-policy.json.
   - Without --coverage (on --path without --base), auto-discovers lcov.info, coverage/lcov.info,
     or target/llvm-cov/lcov.info, and at a terminal offers to run the project's coverage tool.
 
-Policy group selectors:
+Category & smell filters:
+  --bloaters | --oo-abusers | --object-orientation-abusers | --change-preventers | --dispensables | --couplers
+  --category NAME     Filter to a smell category (repeatable)
+  --smell NAME        Filter to a canonical smell ID (repeatable)
   --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME
 
 Exit codes:
@@ -104,21 +175,27 @@ Exit codes:
 
 Examples:
   smells check
+  smells check --bloaters
+  smells check --smell long-method --smell duplicate-code
   smells check --staged --base HEAD
   smells check --base origin/main --coverage lcov.info
   smells check --format table";
 
 const HELP_POLICY_SHOW: &str = "\
-smells policy show [--policy FILE] [--format table|json] [policy group selectors]
+smells policy show [--policy FILE] [--format table|json] [category/smell filters]
 
 Print the resolved policy rules, active groups, modes, and when-to-ignore guidance.
 
-Policy group selectors:
+Category & smell filters:
+  --bloaters | --oo-abusers | --object-orientation-abusers | --change-preventers | --dispensables | --couplers
+  --category NAME     Filter to a smell category (repeatable)
+  --smell NAME        Filter to a canonical smell ID (repeatable)
   --group NAME | --only-group NAME | --all-groups | --no-default-groups | --no-group NAME
 
 Examples:
   smells policy show
-  smells policy show --format json";
+  smells policy show --bloaters
+  smells policy show --smell long-method --format json";
 
 const HELP_POLICY_UPGRADE: &str = "\
 smells policy upgrade [--path DIR] [--policy FILE] [--dry-run]
@@ -258,6 +335,7 @@ struct DoctorOptions {
     base_ref: Option<String>,
     format: Option<String>,
     no_prompt: bool,
+    selection: policy::SelectionOptions,
 }
 
 struct CheckOptions {
@@ -491,10 +569,59 @@ fn selection_flag(
     index: &mut usize,
     selection: &mut policy::SelectionOptions,
 ) -> Result<bool, String> {
-    if group_selection_flag(args, index, selection)? {
+    if category_shorthand_flag(args, index, selection)
+        || smell_or_category_value_flag(args, index, selection)?
+        || group_selection_flag(args, index, selection)?
+    {
         return Ok(true);
     }
     boolean_selection_flag(args, index, selection)
+}
+
+fn category_shorthand_flag(
+    args: &[String],
+    index: &mut usize,
+    selection: &mut policy::SelectionOptions,
+) -> bool {
+    let category = match args[*index].as_str() {
+        "--bloaters" => "bloaters",
+        "--oo-abusers" | "--object-orientation-abusers" => "object-orientation-abusers",
+        "--change-preventers" => "change-preventers",
+        "--dispensables" => "dispensables",
+        "--couplers" => "couplers",
+        _ => return false,
+    };
+    selection.only_groups.push(category.into());
+    *index += 1;
+    true
+}
+
+fn smell_or_category_value_flag(
+    args: &[String],
+    index: &mut usize,
+    selection: &mut policy::SelectionOptions,
+) -> Result<bool, String> {
+    let flag = args[*index].as_str();
+    if !matches!(flag, "--category" | "--smell") {
+        return Ok(false);
+    }
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if value.starts_with('-') || value.is_empty() {
+        return Err(format!("invalid value for {flag}"));
+    }
+    if flag == "--category" {
+        selection
+            .only_groups
+            .push(policy::canonical_category(value)?.into());
+    } else {
+        selection
+            .only_smells
+            .push(policy::canonical_smell_id(value));
+    }
+    *index += 2;
+    Ok(true)
 }
 
 fn group_selection_flag(
@@ -593,7 +720,7 @@ fn consume_show_option(
 }
 
 /// Options that take the next argument as their value.
-const VALUE_OPTIONS: [&str; 12] = [
+const VALUE_OPTIONS: [&str; 14] = [
     "--path",
     "--policy",
     "--base",
@@ -606,6 +733,8 @@ const VALUE_OPTIONS: [&str; 12] = [
     "--only-group",
     "--no-group",
     "--rule-pack",
+    "--category",
+    "--smell",
 ];
 
 /// Whether `--help` or `-h` is given as an option, not as an option's value: in
@@ -694,6 +823,7 @@ struct PendingInitOptions {
     rule_pack: Option<String>,
     hook: bool,
     force: bool,
+    selection: policy::SelectionOptions,
 }
 
 fn init_switch(flag: &str, pending: &mut PendingInitOptions) -> Result<bool, String> {
@@ -723,23 +853,31 @@ fn init_value_option(
 
 fn init_command(args: &[String]) -> Result<Command, String> {
     let mut pending = PendingInitOptions::default();
-    let mut rest = &args[1..];
-    while let Some((flag, after)) = rest.split_first() {
+    let mut index = 1;
+    for _ in 0..args.len() {
+        if index >= args.len() {
+            break;
+        }
+        let flag = &args[index];
         if init_switch(flag, &mut pending)? {
-            rest = after;
+            index += 1;
             continue;
         }
-        let (value, after) = after
-            .split_first()
+        if selection_flag(args, &mut index, &mut pending.selection)? {
+            continue;
+        }
+        let value = args
+            .get(index + 1)
             .ok_or_else(|| format!("missing value for {flag}"))?;
         init_value_option(flag, value, &mut pending)?;
-        rest = after;
+        index += 2;
     }
     Ok(Command::Init(init::InitOptions {
         path: pending.path.unwrap_or_else(|| PathBuf::from(".")),
         rule_pack: pending.rule_pack,
         hook: pending.hook,
         force: pending.force,
+        selection: pending.selection,
     }))
 }
 
@@ -751,6 +889,7 @@ struct PendingDoctorOptions {
     base_ref: Option<String>,
     format: Option<String>,
     no_prompt: bool,
+    selection: policy::SelectionOptions,
 }
 
 fn set_doctor_option(
@@ -770,21 +909,28 @@ fn set_doctor_option(
 
 fn doctor_command(args: &[String]) -> Result<Command, String> {
     let mut pending = PendingDoctorOptions::default();
-    let mut rest = &args[1..];
-    while let Some((flag, after)) = rest.split_first() {
+    let mut index = 1;
+    for _ in 0..args.len() {
+        if index >= args.len() {
+            break;
+        }
+        let flag = &args[index];
         if flag == "--no-prompt" {
             if pending.no_prompt {
                 return Err(format!("unknown, repeated or invalid option: {flag}"));
             }
             pending.no_prompt = true;
-            rest = after;
+            index += 1;
             continue;
         }
-        let (value, after) = after
-            .split_first()
+        if selection_flag(args, &mut index, &mut pending.selection)? {
+            continue;
+        }
+        let value = args
+            .get(index + 1)
             .ok_or_else(|| format!("missing value for {flag}"))?;
         set_doctor_option(flag, value, &mut pending)?;
-        rest = after;
+        index += 2;
     }
     Ok(Command::Doctor(DoctorOptions {
         source: pending.source.unwrap_or_else(|| PathBuf::from(".")),
@@ -793,6 +939,7 @@ fn doctor_command(args: &[String]) -> Result<Command, String> {
         base_ref: pending.base_ref,
         format: pending.format,
         no_prompt: pending.no_prompt,
+        selection: pending.selection,
     }))
 }
 
@@ -823,11 +970,12 @@ fn run_doctor(options: &DoctorOptions) -> Result<u8, String> {
             coverage_tool::plan(root, language.as_deref())
         },
     );
-    let report = doctor::diagnose(
+    let report = doctor::diagnose_with_selection(
         &options.source,
         options.policy_path.as_deref(),
         coverage.as_deref(),
         options.base_ref.as_deref(),
+        &options.selection,
     );
     if options.format.as_deref() == Some("json") {
         let json = serde_json::to_string_pretty(&doctor::to_json(&report))
@@ -1026,7 +1174,12 @@ fn emit_report(report: &mut report::Report, options: &CheckOptions) -> Result<us
     }
     write_finding_log(report, log_path)?;
     if !json_stdout {
-        print_hook_summary(report, log_path, options.report_path.as_deref());
+        print_hook_summary(
+            report,
+            log_path,
+            options.report_path.as_deref(),
+            options.selection.filter_label().as_deref(),
+        );
     }
     Ok(saved_json_bytes.unwrap_or(stdout_bytes))
 }
@@ -1105,7 +1258,7 @@ fn skip_hook_scan(options: &CheckOptions) -> Result<bool, String> {
         fs::write(path, format!("{line}\n"))
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     }
-    println!("{line}");
+    println!("{}", style_skip_line(&line, stdout_uses_color()));
     Ok(true)
 }
 
@@ -1261,26 +1414,94 @@ fn ratchet_verdict_explanation(
     )
 }
 
-/// The hook verdict counts this commit; the burn rate counts the whole repository
-/// since its origin, so label it as the lifetime trend it is. A ratchet scan that
-/// blocks never lands, so its trajectory is only what the commit would do.
-fn hook_burn_rate_line(
-    trajectory: &burn_rate::BurnRateTrajectory,
-    counts: VerdictCounts,
-    ratchet: bool,
-) -> String {
-    if ratchet && (counts.blocking > 0 || counts.errors > 0) {
-        burn_rate::format_terminal_line(trajectory, "Lifetime burn rate if this commit landed")
+fn paint(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
     } else {
-        burn_rate::format_terminal_line(trajectory, "Lifetime burn rate")
+        text.to_string()
     }
 }
 
-fn print_hook_summary(
+fn style_skip_line(line: &str, color: bool) -> String {
+    if !color {
+        return line.to_string();
+    }
+    if let Some(rest) = line.strip_prefix("✓ ") {
+        format!("{} {}", paint(true, "1;32", "✓"), paint(true, "2", rest))
+    } else {
+        line.to_string()
+    }
+}
+
+/// The hook verdict counts this commit; the burn rate counts the whole repository
+/// since its origin, so label it as the lifetime trend it is. A ratchet scan that
+/// blocks never lands, so its trajectory is only what the commit would do.
+fn hook_burn_rate_block(
+    trajectory: &burn_rate::BurnRateTrajectory,
+    counts: VerdictCounts,
+    ratchet: bool,
+    color: bool,
+) -> String {
+    let label = if ratchet && (counts.blocking > 0 || counts.errors > 0) {
+        "Lifetime burn rate if this commit landed"
+    } else {
+        "Lifetime burn rate"
+    };
+    burn_rate::format_terminal_block(trajectory, label, color)
+}
+
+fn verdict_banner(
+    counts: VerdictCounts,
+    ratchet: Option<&crate::core::ratchet::RatchetSummary>,
+    color: bool,
+) -> String {
+    let explanation = verdict_explanation(counts, ratchet);
+    if counts.errors > 0 || counts.blocking > 0 {
+        paint(color, "1;31", &format!("✗ {explanation}"))
+    } else {
+        paint(color, "1;32", &format!("✓ {explanation}"))
+    }
+}
+
+fn issues_heading(counts: VerdictCounts, shown: usize, color: bool) -> String {
+    let total = counts.blocking + counts.errors;
+    let label = if counts.errors > 0 && counts.blocking > 0 {
+        "Blocking findings and errors"
+    } else if counts.errors > 0 {
+        "Scanner errors"
+    } else {
+        "Blocking findings"
+    };
+    paint(color, "1", &format!("{label} (showing {shown} of {total})"))
+}
+
+fn style_issue_line(issue: &str, color: bool) -> String {
+    if !color {
+        return format!("  {issue}");
+    }
+    let Some((head, detail)) = issue.split_once(" — ") else {
+        return format!("  {}", paint(true, "1;31", issue));
+    };
+    let parts: Vec<&str> = head.split(" | ").collect();
+    if parts.len() == 4 {
+        return format!(
+            "  {} | {} | {} | {} — {detail}",
+            paint(true, "1;31", parts[0]),
+            paint(true, "31", parts[1]),
+            paint(true, "33", parts[2]),
+            paint(true, "36", parts[3]),
+        );
+    }
+    format!("  {} — {detail}", paint(true, "1;31", head))
+}
+
+fn format_hook_summary(
     report: &report::Report,
     log_path: &std::path::Path,
     report_path: Option<&std::path::Path>,
-) {
+    filter: Option<&str>,
+    color: bool,
+) -> String {
     let counts = VerdictCounts {
         errors: report.summary.error_count,
         blocking: report.summary.blocking_findings,
@@ -1291,14 +1512,38 @@ fn print_hook_summary(
             .saturating_sub(burn_rate::comparable_review_count(report)),
         ignored: report.summary.ignored_findings,
     };
-    println!("{}", verdict_explanation(counts, report.ratchet.as_ref()));
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        verdict_banner(counts, report.ratchet.as_ref(), color)
+    );
+    if let Some(filter) = filter {
+        let _ = writeln!(out, "{}", paint(color, "36", &format!("Filter: {filter}")));
+    }
     if let Some(trajectory) = &report.burn_rate {
-        println!(
-            "{}",
-            hook_burn_rate_line(trajectory, counts, report.ratchet.is_some())
+        let _ = writeln!(
+            out,
+            "\n{}",
+            hook_burn_rate_block(trajectory, counts, report.ratchet.is_some(), color)
         );
     }
-    println!(
+    let issues = report::top_issues(report, SUMMARY_ISSUES);
+    if !issues.is_empty() {
+        let _ = writeln!(out, "\n{}", issues_heading(counts, issues.len(), color));
+        for issue in &issues {
+            let _ = writeln!(out, "{}", style_issue_line(issue, color));
+        }
+        let hidden = (counts.blocking + counts.errors).saturating_sub(issues.len());
+        if hidden > 0 {
+            let _ = writeln!(
+                out,
+                "{}",
+                paint(color, "2", &format!("  +{hidden} more in the Finding Log"))
+            );
+        }
+    }
+    let summary_line = format!(
         "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
         report.summary.verdict,
         report.summary.matched_findings,
@@ -1308,20 +1553,43 @@ fn print_hook_summary(
         report.summary.error_count,
         report::ratchet_summary_note(report),
     );
-    let issues = report::top_issues(report, SUMMARY_ISSUES);
-    for issue in &issues {
-        println!("  {issue}");
-    }
-    let hidden = (report.summary.blocking_findings + report.summary.error_count)
-        .saturating_sub(issues.len());
-    if hidden > 0 {
-        println!("  +{hidden} more in the Finding Log");
-    }
-    println!("Finding Log: {}", log_path.display());
-    println!("Start at the Issue Index, then read every referenced detail.");
+    let _ = writeln!(out, "\n{}", paint(color, "2", &summary_line));
+    let _ = writeln!(
+        out,
+        "{} {}",
+        paint(color, "1", "Finding Log:"),
+        paint(color, "36", &log_path.display().to_string())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        paint(
+            color,
+            "2",
+            "Start at the Issue Index, then read every referenced detail."
+        )
+    );
     if let Some(path) = report_path {
-        println!("JSON Evidence Report: {}", path.display());
+        let _ = writeln!(
+            out,
+            "{} {}",
+            paint(color, "1", "JSON Evidence Report:"),
+            paint(color, "36", &path.display().to_string())
+        );
     }
+    out
+}
+
+fn print_hook_summary(
+    report: &report::Report,
+    log_path: &std::path::Path,
+    report_path: Option<&std::path::Path>,
+    filter: Option<&str>,
+) {
+    print!(
+        "{}",
+        format_hook_summary(report, log_path, report_path, filter, stdout_uses_color())
+    );
 }
 
 struct CountingWriter<W> {
@@ -1771,10 +2039,15 @@ mod tests {
             crap_estimates: 0,
             ignored: 0,
         };
-        assert!(hook_burn_rate_line(&trajectory, counts, true)
-            .starts_with("Lifetime burn rate if this commit landed (since baseline abcdef1, across 3 commits): Blockers 99 -> 100"));
+        let projected = hook_burn_rate_block(&trajectory, counts, true, false);
         assert!(
-            hook_burn_rate_line(&trajectory, counts, false)
+            projected.starts_with(
+                "Lifetime burn rate if this commit landed (since baseline abcdef1, across 3 commits)\n  • Blockers 99 -> 100"
+            ),
+            "{projected}"
+        );
+        assert!(
+            hook_burn_rate_block(&trajectory, counts, false, false)
                 .starts_with("Lifetime burn rate (since baseline")
         );
         let passed = VerdictCounts {
@@ -1782,7 +2055,7 @@ mod tests {
             ..counts
         };
         assert!(
-            hook_burn_rate_line(&trajectory, passed, true)
+            hook_burn_rate_block(&trajectory, passed, true, false)
                 .starts_with("Lifetime burn rate (since baseline")
         );
         let errored = VerdictCounts {
@@ -1790,7 +2063,7 @@ mod tests {
             ..passed
         };
         assert!(
-            hook_burn_rate_line(&trajectory, errored, true)
+            hook_burn_rate_block(&trajectory, errored, true, false)
                 .starts_with("Lifetime burn rate if this commit landed"),
             "an erroring hook scan blocks the commit too"
         );
@@ -1933,11 +2206,281 @@ mod tests {
             vec!["doctor", "--policy", "-h"],
             vec!["rules", "--rule-pack", "--help"],
             vec!["init", "--path", "-h"],
+            vec!["doctor", "--category", "-h"],
+            vec![
+                "check",
+                "--smell",
+                "--help",
+                "--policy",
+                "quality-policy.json",
+            ],
         ] {
             assert!(
                 !matches!(command(&arguments(&args)), Ok(Command::Help(_))),
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn category_and_smell_flags_parse_across_check_doctor_init_and_policy_show() {
+        let Ok(Command::Doctor(doc)) = command(&arguments(&[
+            "doctor",
+            "--no-prompt",
+            "--path",
+            "app",
+            "--base",
+            "HEAD",
+            "--bloaters",
+            "--oo-abusers",
+            "--smell",
+            "Feature_Envy",
+            "--format",
+            "json",
+        ])) else {
+            panic!("doctor rejected category/smell flags");
+        };
+        assert!(doc.no_prompt);
+        assert_eq!(doc.source, PathBuf::from("app"));
+        assert_eq!(doc.base_ref.as_deref(), Some("HEAD"));
+        assert_eq!(doc.format.as_deref(), Some("json"));
+        assert_eq!(
+            doc.selection.only_groups,
+            vec!["bloaters", "object-orientation-abusers"]
+        );
+        assert_eq!(doc.selection.only_smells, vec!["feature-envy"]);
+
+        let Ok(Command::Init(init_opts)) = command(&arguments(&[
+            "init",
+            "--hook",
+            "--change-preventers",
+            "--dispensables",
+            "--couplers",
+            "--category",
+            "bloaters",
+        ])) else {
+            panic!("init rejected category flags");
+        };
+        assert!(init_opts.hook);
+        assert_eq!(
+            init_opts.selection.only_groups,
+            vec!["change-preventers", "dispensables", "couplers", "bloaters"]
+        );
+
+        let Ok(Command::Check(chk)) = command(&arguments(&[
+            "check",
+            "--policy",
+            "quality-policy.json",
+            "--smell",
+            "long-method",
+            "--object-orientation-abusers",
+            "--base",
+            "HEAD",
+        ])) else {
+            panic!("check rejected category/smell flags");
+        };
+        assert_eq!(chk.base_ref.as_deref(), Some("HEAD"));
+        assert_eq!(
+            chk.selection.only_groups,
+            vec!["object-orientation-abusers"]
+        );
+        assert_eq!(chk.selection.only_smells, vec!["long-method"]);
+
+        let Ok(Command::Show(show)) = command(&arguments(&[
+            "policy",
+            "show",
+            "--policy",
+            "quality-policy.json",
+            "--category",
+            "oo-abusers",
+        ])) else {
+            panic!("policy show rejected --category");
+        };
+        assert_eq!(
+            show.selection.only_groups,
+            vec!["object-orientation-abusers"]
+        );
+
+        for bad in [
+            vec!["doctor", "--category", "unknown"],
+            vec!["doctor", "--category"],
+            vec!["doctor", "--category", "-bad"],
+            vec!["doctor", "--smell"],
+            vec!["doctor", "--smell", "-bad"],
+        ] {
+            assert!(command(&arguments(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn help_overview_documents_all_23_smells_categories_and_workflows() {
+        let registry = policy::registry("rust-v1").unwrap();
+        assert!(HELP_OVERVIEW.contains("What is smells?"));
+        assert!(HELP_OVERVIEW.contains("smells doctor vs. smells check:"));
+        assert!(HELP_OVERVIEW.contains("Anatomy of a finding & the Finding Log"));
+        assert!(HELP_OVERVIEW.contains("Pre-commit hook"));
+        for smell in &registry.smells {
+            assert!(
+                HELP_OVERVIEW.contains(&smell.id),
+                "HELP_OVERVIEW missing canonical smell {}",
+                smell.id
+            );
+        }
+        assert!(HELP_INIT.contains("--bloaters"));
+        assert!(HELP_DOCTOR.contains("--bloaters"));
+        assert!(HELP_CHECK.contains("--smell"));
+        assert!(HELP_POLICY_SHOW.contains("--category"));
+    }
+
+    #[test]
+    fn format_hook_summary_and_skip_line_render_spaced_plain_and_colored_views() {
+        let policy_text = include_str!("../../../examples/quality-policy.json");
+        let registry = policy::registry_for_policy(policy_text).unwrap();
+        let policy = policy::parse(policy_text, &registry).unwrap();
+        let mut report = report::Report::new(
+            &registry,
+            &policy,
+            "working_tree",
+            &[],
+            &crate::core::model::History::default(),
+        );
+        report.summary.verdict = "passed_clean".into();
+        let clean = format_hook_summary(
+            &report,
+            Path::new("smells-findings.log"),
+            Some(Path::new("smells-report.json")),
+            Some("bloaters"),
+            false,
+        );
+        assert!(clean.contains("✓ Clean:"), "{clean}");
+        assert!(clean.contains("Filter: bloaters\n"), "{clean}");
+        assert!(
+            clean.contains("\nScan summary | verdict: passed_clean"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains("Finding Log: smells-findings.log\n"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains("JSON Evidence Report: smells-report.json\n"),
+            "{clean}"
+        );
+        assert!(!clean.contains("\x1b["), "{clean}");
+
+        let colored_clean = format_hook_summary(
+            &report,
+            Path::new("smells-findings.log"),
+            None,
+            Some("bloaters"),
+            true,
+        );
+        assert!(
+            colored_clean.contains("\x1b[1;32m✓ Clean:"),
+            "{colored_clean}"
+        );
+        assert!(
+            colored_clean.contains("\x1b[36mFilter: bloaters\x1b[0m"),
+            "{colored_clean}"
+        );
+    }
+
+    #[test]
+    fn hook_summary_headings_banners_errors_and_skip_line_style_every_state() {
+        let policy_text = include_str!("../../../examples/quality-policy.json");
+        let registry = policy::registry_for_policy(policy_text).unwrap();
+        let policy = policy::parse(policy_text, &registry).unwrap();
+        let mut report = report::Report::new(
+            &registry,
+            &policy,
+            "working_tree",
+            &[],
+            &crate::core::model::History::default(),
+        );
+        let counts_err = VerdictCounts {
+            errors: 2,
+            blocking: 0,
+            review: 0,
+            crap_estimates: 0,
+            ignored: 0,
+        };
+        assert!(verdict_banner(counts_err, None, false).starts_with("✗ Scan incomplete:"));
+        assert!(verdict_banner(counts_err, None, true).starts_with("\x1b[1;31m✗ Scan incomplete:"));
+        let counts_block = VerdictCounts {
+            errors: 0,
+            blocking: 2,
+            ..counts_err
+        };
+        assert!(verdict_banner(counts_block, None, false).starts_with("✗ Blocked:"));
+        assert_eq!(
+            issues_heading(counts_block, 2, false),
+            "Blocking findings (showing 2 of 2)"
+        );
+        assert_eq!(
+            issues_heading(counts_err, 2, false),
+            "Scanner errors (showing 2 of 2)"
+        );
+        let counts_both = VerdictCounts {
+            errors: 1,
+            blocking: 2,
+            ..counts_err
+        };
+        assert_eq!(
+            issues_heading(counts_both, 3, false),
+            "Blocking findings and errors (showing 3 of 3)"
+        );
+
+        // One error shows its section with no "+N more" footer; four errors show "+2 more".
+        report.error("first error");
+        report.summary.error_count = 1;
+        report.summary.verdict = "incomplete_error".into();
+        let one_err =
+            format_hook_summary(&report, Path::new("smells-findings.log"), None, None, false);
+        assert!(
+            one_err.contains("Scanner errors (showing 1 of 1)\n  E000001"),
+            "{one_err}"
+        );
+        assert!(!one_err.contains("more in the Finding Log"), "{one_err}");
+        for msg in ["second error", "third error", "fourth error"] {
+            report.error(msg);
+        }
+        report.summary.error_count = 4;
+        report.summary.blocking_findings = 1;
+        let many_err =
+            format_hook_summary(&report, Path::new("smells-findings.log"), None, None, false);
+        assert!(
+            many_err.contains("Blocking findings and errors (showing 3 of 5)\n"),
+            "{many_err}"
+        );
+        assert!(
+            many_err.contains("  +2 more in the Finding Log\n"),
+            "{many_err}"
+        );
+        let styled_issue = style_issue_line(
+            "F000001 | blocking | rust.function_lines | src/lib.rs:10:1 — Long Method (`f`: function lines 120, matches > 100)",
+            true,
+        );
+        assert!(
+            styled_issue.contains("\x1b[1;31mF000001\x1b[0m"),
+            "{styled_issue}"
+        );
+        assert!(
+            styled_issue.contains("\x1b[36msrc/lib.rs:10:1\x1b[0m"),
+            "{styled_issue}"
+        );
+        assert_eq!(style_issue_line("raw", true), "  \x1b[1;31mraw\x1b[0m");
+        assert_eq!(
+            style_issue_line("head — tail", true),
+            "  \x1b[1;31mhead\x1b[0m — tail"
+        );
+        assert_eq!(
+            style_skip_line("✓ smells: scan skipped: ok", false),
+            "✓ smells: scan skipped: ok"
+        );
+        assert_eq!(
+            style_skip_line("✓ smells: scan skipped: ok", true),
+            "\x1b[1;32m✓\x1b[0m \x1b[2msmells: scan skipped: ok\x1b[0m"
+        );
+        assert_eq!(style_skip_line("plain", true), "plain");
     }
 }

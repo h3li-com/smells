@@ -5231,3 +5231,103 @@ fn subproject_hook_skips_changes_outside_its_folder_but_scans_its_own_sources() 
         "{inside:?}"
     );
 }
+
+#[test]
+fn category_and_smell_filters_work_across_doctor_check_and_init_hook() {
+    let workspace = Workspace::new(
+        "pub fn wide(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\n\
+         fn dead_helper() -> u8 { 1 }\n",
+    );
+    init_git_repo(&workspace.path);
+    git_stage_and_commit(&workspace.path, "initial");
+
+    // 1. `smells doctor --bloaters` shows Filter: bloaters, only Bloaters category, and Long Parameter List (not Dead Code).
+    let doc = workspace.command(&["doctor", "--path", ".", "--bloaters"]);
+    assert_eq!(doc.status.code(), Some(0), "{doc:?}");
+    let doc_stdout = String::from_utf8(doc.stdout).unwrap();
+    assert!(doc_stdout.contains("Filter: bloaters\n"), "{doc_stdout}");
+    assert!(doc_stdout.contains("Bloaters"), "{doc_stdout}");
+    assert!(!doc_stdout.contains("Dispensables"), "{doc_stdout}");
+    assert!(doc_stdout.contains("Long Parameter List"), "{doc_stdout}");
+    assert!(!doc_stdout.contains("Dead Code"), "{doc_stdout}");
+    assert!(
+        doc_stdout.contains("smells check --bloaters"),
+        "{doc_stdout}"
+    );
+
+    // 2. `smells check --bloaters` blocks only on the Bloater, showing spaced layout & Filter.
+    let chk_bloaters = workspace.command(&["check", "--bloaters"]);
+    assert_eq!(chk_bloaters.status.code(), Some(1), "{chk_bloaters:?}");
+    let bloaters_stdout = String::from_utf8(chk_bloaters.stdout).unwrap();
+    assert!(
+        bloaters_stdout.contains("Filter: bloaters\n"),
+        "{bloaters_stdout}"
+    );
+    assert!(
+        bloaters_stdout.contains("\nBlocking findings (showing 1 of 1)\n"),
+        "{bloaters_stdout}"
+    );
+    assert!(
+        bloaters_stdout.contains("rust.function_arguments"),
+        "{bloaters_stdout}"
+    );
+    assert!(
+        !bloaters_stdout.contains("rust.unused_code"),
+        "{bloaters_stdout}"
+    );
+
+    // 3. `smells check --dispensables` blocks only on Dead Code.
+    let chk_disp = workspace.command(&["check", "--dispensables"]);
+    assert_eq!(chk_disp.status.code(), Some(1), "{chk_disp:?}");
+    let disp_stdout = String::from_utf8(chk_disp.stdout).unwrap();
+    assert!(disp_stdout.contains("rust.unused_code"), "{disp_stdout}");
+    assert!(
+        !disp_stdout.contains("rust.function_arguments"),
+        "{disp_stdout}"
+    );
+
+    // 4. `smells check --couplers` is clean (0 blockers).
+    let chk_couplers = workspace.command(&["check", "--couplers"]);
+    assert_eq!(chk_couplers.status.code(), Some(0), "{chk_couplers:?}");
+    let couplers_stdout = String::from_utf8(chk_couplers.stdout).unwrap();
+    assert!(couplers_stdout.contains("✓ Clean:"), "{couplers_stdout}");
+
+    // 5. `smells check --smell long-parameter-list` targets a single smell; unknown smell fails closed.
+    let chk_smell = workspace.command(&["check", "--smell", "long-parameter-list"]);
+    assert_eq!(chk_smell.status.code(), Some(1), "{chk_smell:?}");
+    assert!(String::from_utf8_lossy(&chk_smell.stdout).contains("rust.function_arguments"));
+    let bad_smell = workspace.command(&["check", "--smell", "made-up-smell"]);
+    assert_eq!(bad_smell.status.code(), Some(2), "{bad_smell:?}");
+    assert!(String::from_utf8_lossy(&bad_smell.stderr).contains("unknown smell `made-up-smell`"));
+
+    // 6. `smells init --hook --bloaters` wires --bloaters into the pre-commit hook:
+    //    staging a new Dead Code passes, while staging a new Long Parameter List blocks.
+    let init = workspace.command(&["init", "--hook", "--bloaters"]);
+    assert_eq!(init.status.code(), Some(0), "{init:?}");
+    let hook_path = workspace.path.join(".git/hooks/pre-commit");
+    let hook_script = fs::read_to_string(&hook_path).unwrap();
+    assert!(
+        hook_script.contains("smells check --staged --bloaters --base HEAD"),
+        "{hook_script}"
+    );
+    workspace.source(
+        "src/lib.rs",
+        "pub fn wide(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\n\
+         fn dead_helper() -> u8 { 1 }\n\
+         fn another_dead_helper() -> u8 { 2 }\n",
+    );
+    workspace.git(&["add", "-A"]);
+    let staged_dead = workspace.command(&["check", "--staged", "--bloaters", "--base", "HEAD"]);
+    assert_eq!(staged_dead.status.code(), Some(0), "{staged_dead:?}");
+
+    workspace.source(
+        "src/lib.rs",
+        "pub fn wide(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\n\
+         pub fn wide2(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\n\
+         fn dead_helper() -> u8 { 1 }\n",
+    );
+    workspace.git(&["add", "-A"]);
+    let staged_bloater = workspace.command(&["check", "--staged", "--bloaters", "--base", "HEAD"]);
+    assert_eq!(staged_bloater.status.code(), Some(1), "{staged_bloater:?}");
+    assert!(String::from_utf8_lossy(&staged_bloater.stdout).contains("rust.function_arguments"));
+}
