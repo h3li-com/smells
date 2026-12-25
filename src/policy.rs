@@ -76,10 +76,11 @@ pub(crate) enum Mode {
     Off,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SelectionOptions {
     pub included_groups: Vec<String>,
     pub only_groups: Vec<String>,
+    pub only_smells: Vec<String>,
     pub excluded_groups: Vec<String>,
     pub all_groups: bool,
     pub no_default_groups: bool,
@@ -89,10 +90,128 @@ impl SelectionOptions {
     pub(crate) fn is_default(&self) -> bool {
         self.included_groups.is_empty()
             && self.only_groups.is_empty()
+            && self.only_smells.is_empty()
             && self.excluded_groups.is_empty()
             && !self.all_groups
             && !self.no_default_groups
     }
+
+    /// Whether a smell with no rules in this language pack (such as `refused-bequest`
+    /// in Rust) belongs to the active filter.
+    pub(crate) fn includes_smell_metadata(&self, smell_id: &str, category: &str) -> bool {
+        if self
+            .excluded_groups
+            .iter()
+            .any(|group| group == category || group == "all")
+        {
+            return false;
+        }
+        if !self.only_groups.is_empty() || !self.only_smells.is_empty() {
+            return self.only_smells.iter().any(|id| id == smell_id)
+                || self
+                    .only_groups
+                    .iter()
+                    .any(|group| group == category || group == "all");
+        }
+        !self.no_default_groups
+            || self.all_groups
+            || self
+                .included_groups
+                .iter()
+                .any(|group| group == category || group == "all")
+    }
+
+    /// Canonical CLI flags reproducing this selection (used by `init --hook` and `doctor`).
+    pub(crate) fn cli_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        for group in &self.only_groups {
+            if let Some(flag) = category_shorthand_flag(group) {
+                args.push(flag.into());
+            } else {
+                args.push("--only-group".into());
+                args.push(group.clone());
+            }
+        }
+        for smell in &self.only_smells {
+            args.push("--smell".into());
+            args.push(smell.clone());
+        }
+        for group in &self.included_groups {
+            args.push("--group".into());
+            args.push(group.clone());
+        }
+        for group in &self.excluded_groups {
+            args.push("--no-group".into());
+            args.push(group.clone());
+        }
+        if self.all_groups {
+            args.push("--all-groups".into());
+        }
+        if self.no_default_groups {
+            args.push("--no-default-groups".into());
+        }
+        args
+    }
+
+    /// Compact human-readable summary of active filters, or `None` for the default selection.
+    pub(crate) fn filter_label(&self) -> Option<String> {
+        if self.is_default() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !self.only_groups.is_empty() {
+            parts.push(self.only_groups.join(", "));
+        }
+        if !self.only_smells.is_empty() {
+            let prefix = if self.only_smells.len() == 1 {
+                "smell"
+            } else {
+                "smells"
+            };
+            parts.push(format!("{prefix}: {}", self.only_smells.join(", ")));
+        }
+        if !self.included_groups.is_empty() {
+            parts.push(format!("+{}", self.included_groups.join(", +")));
+        }
+        if !self.excluded_groups.is_empty() {
+            parts.push(format!("-{}", self.excluded_groups.join(", -")));
+        }
+        if self.all_groups {
+            parts.push("all groups".into());
+        }
+        if self.no_default_groups {
+            parts.push("no defaults".into());
+        }
+        Some(parts.join(" · "))
+    }
+}
+
+pub(crate) fn canonical_category(name: &str) -> Result<&'static str, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "bloaters" => Ok("bloaters"),
+        "oo-abusers" | "object-orientation-abusers" => Ok("object-orientation-abusers"),
+        "change-preventers" => Ok("change-preventers"),
+        "dispensables" => Ok("dispensables"),
+        "couplers" => Ok("couplers"),
+        _ => Err(format!(
+            "unknown category `{name}`; choose bloaters, oo-abusers (object-orientation-abusers), change-preventers, dispensables, or couplers"
+        )),
+    }
+}
+
+pub(crate) fn category_shorthand_flag(category: &str) -> Option<&'static str> {
+    match category {
+        "bloaters" => Some("--bloaters"),
+        "object-orientation-abusers" => Some("--oo-abusers"),
+        "change-preventers" => Some("--change-preventers"),
+        "dispensables" => Some("--dispensables"),
+        "couplers" => Some("--couplers"),
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_smell_id(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('_', "-")
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -100,6 +219,8 @@ pub(crate) struct ResolvedSelection {
     pub default_groups: Vec<String>,
     pub included_groups: Vec<String>,
     pub only_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_smells: Vec<String>,
     pub excluded_groups: Vec<String>,
     pub all_groups: bool,
     pub no_default_groups: bool,
@@ -732,23 +853,44 @@ struct NamedGroupSelection {
     defaults: BTreeSet<String>,
     included: BTreeSet<String>,
     only: BTreeSet<String>,
+    only_smells: BTreeSet<String>,
     excluded: BTreeSet<String>,
 }
 
 fn validate_selection_options(options: &SelectionOptions) -> Result<(), String> {
-    if !options.only_groups.is_empty()
+    if (!options.only_groups.is_empty() || !options.only_smells.is_empty())
         && (!options.included_groups.is_empty() || options.all_groups || options.no_default_groups)
     {
         return Err(
-            "--only-group conflicts with --group, --all-groups, and --no-default-groups".into(),
+            "--only-group / --category / --smell conflicts with --group, --all-groups, and --no-default-groups".into(),
         );
     }
     Ok(())
 }
 
+fn validate_smell_names(names: &BTreeSet<String>, registry: &Registry) -> Result<(), String> {
+    for name in names {
+        if !registry.smells.iter().any(|smell| smell.id == *name) {
+            return Err(format!(
+                "unknown smell `{name}`; run `smells --help` to see all 23 canonical smells"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn add_smell_rules(selected: &mut BTreeSet<String>, names: &BTreeSet<String>, registry: &Registry) {
+    for name in names {
+        if let Some(smell) = registry.smells.iter().find(|smell| smell.id == *name) {
+            selected.extend(smell.rules.iter().cloned());
+        }
+    }
+}
+
 fn validate_named_group_selection(
     selection: &NamedGroupSelection,
     groups: &BTreeMap<String, BTreeSet<String>>,
+    registry: &Registry,
 ) -> Result<(), String> {
     if selection.defaults.is_empty() {
         return Err("default_groups must select at least one policy group".into());
@@ -761,6 +903,7 @@ fn validate_named_group_selection(
     ] {
         validate_group_names(names, groups)?;
     }
+    validate_smell_names(&selection.only_smells, registry)?;
     Ok(())
 }
 
@@ -768,15 +911,17 @@ fn normalized_group_selection(
     policy: &Policy,
     options: &SelectionOptions,
     groups: &BTreeMap<String, BTreeSet<String>>,
+    registry: &Registry,
 ) -> Result<NamedGroupSelection, String> {
     validate_selection_options(options)?;
     let selection = NamedGroupSelection {
         defaults: unique_groups(&policy.default_groups, "default group")?,
         included: unique_groups(&options.included_groups, "--group")?,
         only: unique_groups(&options.only_groups, "--only-group")?,
+        only_smells: unique_groups(&options.only_smells, "--smell")?,
         excluded: unique_groups(&options.excluded_groups, "--no-group")?,
     };
-    validate_named_group_selection(&selection, groups)?;
+    validate_named_group_selection(&selection, groups, registry)?;
     Ok(selection)
 }
 
@@ -784,9 +929,10 @@ fn selected_rules(
     selection: &NamedGroupSelection,
     options: &SelectionOptions,
     groups: &BTreeMap<String, BTreeSet<String>>,
+    registry: &Registry,
 ) -> BTreeSet<String> {
     let mut selected = BTreeSet::new();
-    if selection.only.is_empty() {
+    if selection.only.is_empty() && selection.only_smells.is_empty() {
         if !options.no_default_groups {
             add_group_rules(&mut selected, &selection.defaults, groups);
         }
@@ -796,6 +942,7 @@ fn selected_rules(
         add_group_rules(&mut selected, &selection.included, groups);
     } else {
         add_group_rules(&mut selected, &selection.only, groups);
+        add_smell_rules(&mut selected, &selection.only_smells, registry);
     }
     let mut removed = BTreeSet::new();
     add_group_rules(&mut removed, &selection.excluded, groups);
@@ -825,8 +972,8 @@ fn resolve_selection(
     options: &SelectionOptions,
 ) -> Result<ResolvedSelection, String> {
     let groups = group_definitions(registry);
-    let names = normalized_group_selection(policy, options, &groups)?;
-    let selected = selected_rules(&names, options, &groups);
+    let names = normalized_group_selection(policy, options, &groups, registry)?;
+    let selected = selected_rules(&names, options, &groups, registry);
     let all = &groups["all"];
     let active: Vec<_> = selected
         .iter()
@@ -837,6 +984,7 @@ fn resolve_selection(
         default_groups: names.defaults.into_iter().collect(),
         included_groups: names.included.into_iter().collect(),
         only_groups: names.only.into_iter().collect(),
+        only_smells: names.only_smells.into_iter().collect(),
         excluded_groups: names.excluded.into_iter().collect(),
         all_groups: options.all_groups,
         no_default_groups: options.no_default_groups,
@@ -1036,6 +1184,13 @@ mod tests {
         assert!(
             !SelectionOptions {
                 all_groups: true,
+                ..SelectionOptions::default()
+            }
+            .is_default()
+        );
+        assert!(
+            !SelectionOptions {
+                only_smells: vec!["long-method".into()],
                 ..SelectionOptions::default()
             }
             .is_default()
@@ -1469,5 +1624,219 @@ mod tests {
         value["rules"] = json!([]);
         let error = parse(&serde_json::to_string(&value).unwrap(), &registry).unwrap_err();
         assert!(error.contains("an object with unique keys"), "{error}");
+    }
+
+    #[test]
+    fn category_and_smell_helpers_normalize_validate_and_format_cli_args() {
+        assert_eq!(canonical_category("Bloaters").unwrap(), "bloaters");
+        assert_eq!(
+            canonical_category("oo-abusers").unwrap(),
+            "object-orientation-abusers"
+        );
+        assert_eq!(
+            canonical_category("object-orientation-abusers").unwrap(),
+            "object-orientation-abusers"
+        );
+        assert_eq!(
+            canonical_category("change-preventers").unwrap(),
+            "change-preventers"
+        );
+        assert_eq!(canonical_category("dispensables").unwrap(), "dispensables");
+        assert_eq!(canonical_category("couplers").unwrap(), "couplers");
+        assert!(
+            canonical_category("bogus")
+                .unwrap_err()
+                .contains("unknown category")
+        );
+
+        assert_eq!(category_shorthand_flag("bloaters"), Some("--bloaters"));
+        assert_eq!(
+            category_shorthand_flag("object-orientation-abusers"),
+            Some("--oo-abusers")
+        );
+        assert_eq!(
+            category_shorthand_flag("change-preventers"),
+            Some("--change-preventers")
+        );
+        assert_eq!(
+            category_shorthand_flag("dispensables"),
+            Some("--dispensables")
+        );
+        assert_eq!(category_shorthand_flag("couplers"), Some("--couplers"));
+        assert_eq!(category_shorthand_flag("source"), None);
+
+        assert_eq!(canonical_smell_id(" Long_Method "), "long-method");
+
+        assert_eq!(SelectionOptions::default().filter_label(), None);
+        let opts = SelectionOptions {
+            only_groups: vec!["bloaters".into(), "source".into()],
+            only_smells: vec!["feature-envy".into()],
+            included_groups: vec!["evidence".into()],
+            excluded_groups: vec!["couplers".into()],
+            all_groups: true,
+            no_default_groups: true,
+        };
+        assert_eq!(
+            opts.cli_args(),
+            vec![
+                "--bloaters",
+                "--only-group",
+                "source",
+                "--smell",
+                "feature-envy",
+                "--group",
+                "evidence",
+                "--no-group",
+                "couplers",
+                "--all-groups",
+                "--no-default-groups",
+            ]
+        );
+        let label = opts.filter_label().unwrap();
+        assert!(label.contains("bloaters, source"), "{label}");
+        assert!(label.contains("smell: feature-envy"), "{label}");
+        assert!(label.contains("+evidence"), "{label}");
+        assert!(label.contains("-couplers"), "{label}");
+        assert!(label.contains("all groups"), "{label}");
+        assert!(label.contains("no defaults"), "{label}");
+        let multi_smell = SelectionOptions {
+            only_smells: vec!["long-method".into(), "dead-code".into()],
+            ..SelectionOptions::default()
+        };
+        assert_eq!(
+            multi_smell.filter_label().as_deref(),
+            Some("smells: long-method, dead-code")
+        );
+    }
+
+    #[test]
+    fn smell_selection_filters_rules_includes_metadata_and_fails_closed() {
+        let registry = registry("rust-v1").unwrap();
+        let text = include_str!("../examples/quality-policy.json");
+
+        let single = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                only_smells: vec!["long-method".into()],
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            single.resolved.selected_rule_ids,
+            vec!["rust.function_crap", "rust.function_lines"]
+        );
+        assert_eq!(single.resolved.only_smells, vec!["long-method"]);
+
+        // Union of a category and an extra smell works cleanly.
+        let combined = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                only_groups: vec!["change-preventers".into()],
+                only_smells: vec!["long-parameter-list".into()],
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(combined.selected("rust.divergent_change"));
+        assert!(combined.selected("rust.shotgun_surgery"));
+        assert!(combined.selected("rust.function_arguments"));
+        assert!(!combined.selected("rust.function_lines"));
+
+        // Valid not-applicable smell (refused-bequest in Rust) succeeds with 0 rules.
+        let na = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                only_smells: vec!["refused-bequest".into()],
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(na.resolved.selected_rule_ids.is_empty());
+
+        // Unknown, duplicate, and conflicting smell selectors fail closed.
+        let unknown = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                only_smells: vec!["no-such-smell".into()],
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            unknown.contains("unknown smell `no-such-smell`"),
+            "{unknown}"
+        );
+
+        let dup = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                only_smells: vec!["long-method".into(), "long-method".into()],
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(dup.contains("duplicate --smell selector"), "{dup}");
+
+        let conflict = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                only_smells: vec!["long-method".into()],
+                all_groups: true,
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(conflict.contains("conflicts with --group"), "{conflict}");
+    }
+
+    #[test]
+    fn selection_metadata_and_non_only_groups_follow_filter_rules() {
+        let registry = registry("rust-v1").unwrap();
+        let text = include_str!("../examples/quality-policy.json");
+        // Without --only-group or --smell, --all-groups and --group remain valid.
+        let non_only = parse_with_selection(
+            text,
+            &registry,
+            &SelectionOptions {
+                included_groups: vec!["source".into()],
+                all_groups: true,
+                ..SelectionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            non_only.resolved.selected_rule_ids.len(),
+            registry.rules.len()
+        );
+
+        // Metadata inclusion matches category, smell, exclusions, and default overrides.
+        let bloaters = SelectionOptions {
+            only_groups: vec!["bloaters".into()],
+            ..SelectionOptions::default()
+        };
+        assert!(bloaters.includes_smell_metadata("long-method", "bloaters"));
+        assert!(!bloaters.includes_smell_metadata("refused-bequest", "object-orientation-abusers"));
+        let excluded = SelectionOptions {
+            excluded_groups: vec!["object-orientation-abusers".into()],
+            ..SelectionOptions::default()
+        };
+        assert!(!excluded.includes_smell_metadata("refused-bequest", "object-orientation-abusers"));
+        assert!(excluded.includes_smell_metadata("long-method", "bloaters"));
+        let no_defaults = SelectionOptions {
+            no_default_groups: true,
+            included_groups: vec!["object-orientation-abusers".into()],
+            ..SelectionOptions::default()
+        };
+        assert!(
+            no_defaults.includes_smell_metadata("refused-bequest", "object-orientation-abusers")
+        );
+        assert!(!no_defaults.includes_smell_metadata("long-method", "bloaters"));
     }
 }

@@ -73,8 +73,9 @@ pub(crate) struct Check {
     pub detail: String,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct DoctorReport {
+    pub filter: Option<String>,
     pub checks: Vec<Check>,
     pub diagnostics: Option<Diagnostics>,
     pub burndown: Option<Burndown>,
@@ -464,11 +465,29 @@ pub(crate) fn git_commit_distance(root: &Path, base_commit: &str) -> (usize, usi
 
 /// Runs every preflight check and, when inputs are valid, builds compact codebase smell
 /// diagnostics plus an optional (or auto-detected) `--base` burndown comparison.
+#[cfg(test)]
 pub(crate) fn diagnose(
     root: &Path,
     policy_path: Option<&Path>,
     coverage_path: Option<&Path>,
     base_ref: Option<&str>,
+) -> DoctorReport {
+    diagnose_with_selection(
+        root,
+        policy_path,
+        coverage_path,
+        base_ref,
+        &SelectionOptions::default(),
+    )
+}
+
+/// Runs `diagnose` scoped to an explicit category, smell, or policy-group selection.
+pub(crate) fn diagnose_with_selection(
+    root: &Path,
+    policy_path: Option<&Path>,
+    coverage_path: Option<&Path>,
+    base_ref: Option<&str>,
+    selection: &SelectionOptions,
 ) -> DoctorReport {
     let mut checks = Vec::new();
     let resolved = resolve_policy(root, policy_path);
@@ -481,6 +500,7 @@ pub(crate) fn diagnose(
             let options = InputOptions {
                 coverage_path,
                 base_ref,
+                selection,
             };
             diagnose_inputs(root, policy_source, options, &mut checks)
         }
@@ -490,19 +510,22 @@ pub(crate) fn diagnose(
         }
     };
     append_governance_checks(root, &policy_file, &mut checks);
+    let filter_args = selection.cli_args();
     let next_steps = match (&resolved, &diagnostics) {
-        (Ok(policy_source), Some(diagnostics)) => next_steps(
+        (Ok(policy_source), Some(diagnostics)) => next_steps_for_selection(
             root,
             policy_source,
             burndown.as_ref(),
             coverage_file.as_deref(),
             &checks,
             diagnostics.blocking_findings,
+            &filter_args,
         ),
         (Err(_), _) => missing_policy_steps(root),
         _ => Vec::new(),
     };
     DoctorReport {
+        filter: selection.filter_label(),
         checks,
         diagnostics,
         burndown,
@@ -633,6 +656,7 @@ fn missing_policy_steps(root: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn next_steps(
     root: &Path,
     policy_source: &ResolvedPolicy,
@@ -640,6 +664,26 @@ fn next_steps(
     coverage_file: Option<&str>,
     checks: &[Check],
     blocking: usize,
+) -> Vec<String> {
+    next_steps_for_selection(
+        root,
+        policy_source,
+        burndown,
+        coverage_file,
+        checks,
+        blocking,
+        &[],
+    )
+}
+
+fn next_steps_for_selection(
+    root: &Path,
+    policy_source: &ResolvedPolicy,
+    burndown: Option<&Burndown>,
+    coverage_file: Option<&str>,
+    checks: &[Check],
+    blocking: usize,
+    filter_args: &[String],
 ) -> Vec<String> {
     let mut steps = Vec::new();
     let built_in_policy = matches!(policy_source, ResolvedPolicy::BuiltIn { .. });
@@ -652,7 +696,7 @@ fn next_steps(
         return steps;
     }
     let ratchet = burndown.filter(|entry| !entry.historical_checkpoint);
-    let check = check_command(root, policy_source, ratchet, coverage_file);
+    let check = check_command(root, policy_source, ratchet, coverage_file, filter_args);
     steps.push(check);
     // Doctor reports health and exits 0 with blockers present; the gate does not.
     // Say so, so the two exit codes never look contradictory.
@@ -706,6 +750,7 @@ fn check_command(
     policy_source: &ResolvedPolicy,
     ratchet: Option<&Burndown>,
     coverage_file: Option<&str>,
+    filter_args: &[String],
 ) -> String {
     let mut check = String::from("smells check");
     if root != Path::new(".") {
@@ -716,6 +761,9 @@ fn check_command(
         && !same_file(path, &root.join("quality-policy.json"))
     {
         let _ = write!(check, " --policy {}", shell_path(path));
+    }
+    for arg in filter_args {
+        let _ = write!(check, " {}", shell_word(arg));
     }
     if let Some(burndown) = ratchet {
         let _ = write!(check, " --base {}", shell_word(&burndown.base_ref));
@@ -900,6 +948,7 @@ fn repository_folders(root: &Path) -> Vec<PathBuf> {
 struct InputOptions<'a> {
     coverage_path: Option<&'a Path>,
     base_ref: Option<&'a str>,
+    selection: &'a SelectionOptions,
 }
 
 fn diagnose_inputs(
@@ -914,11 +963,9 @@ fn diagnose_inputs(
     Option<String>,
 ) {
     let captured = match policy_source {
-        ResolvedPolicy::File(path) => {
-            input::working_tree_capture(root, path, &SelectionOptions::default())
-        }
+        ResolvedPolicy::File(path) => input::working_tree_capture(root, path, options.selection),
         ResolvedPolicy::BuiltIn { text, .. } => {
-            input::working_tree_with_policy_text(root, text, &SelectionOptions::default())
+            input::working_tree_with_policy_text(root, text, options.selection)
         }
     };
     let mut captured = match captured {
@@ -941,14 +988,23 @@ fn diagnose_inputs(
     let Some(report) = diagnose_scan(&captured, checks) else {
         return (None, None, None, coverage_file);
     };
-    let diagnostics = diagnostics_from_report(&report, CrapView::Measured);
+    let diagnostics =
+        diagnostics_from_report_with_selection(&report, CrapView::Measured, options.selection);
     checks.push(coverage_check(
         coverage_file.as_deref(),
         &captured,
         diagnostics.estimated_crap_hidden,
     ));
-    let comparable = diagnostics_from_report(&report, CrapView::Comparable);
-    let burndown = run_burndown(root, policy_source, options.base_ref, &comparable, checks);
+    let comparable =
+        diagnostics_from_report_with_selection(&report, CrapView::Comparable, options.selection);
+    let burndown = run_burndown(
+        root,
+        policy_source,
+        options.base_ref,
+        options.selection,
+        &comparable,
+        checks,
+    );
     let rule_pack = &captured.registry.rule_pack;
     let adoption_commit = detect_adoption_commit(root, policy_source, rule_pack);
     let maturation = run_maturation(
@@ -956,10 +1012,11 @@ fn diagnose_inputs(
         policy_source,
         adoption_commit.as_deref(),
         burndown.as_ref().map(|entry| entry.base_commit.as_str()),
+        options.selection,
         &comparable,
         checks,
     );
-    if exit_code(checks) == 0 {
+    if exit_code(checks) == 0 && options.selection.is_default() {
         seed_burn_rate_ledger(
             root,
             rule_pack,
@@ -1135,11 +1192,12 @@ fn run_burndown(
     root: &Path,
     policy_source: &ResolvedPolicy,
     explicit_base: Option<&str>,
+    selection: &SelectionOptions,
     current: &Diagnostics,
     checks: &mut Vec<Check>,
 ) -> Option<Burndown> {
     let target = select_burndown_target(root, explicit_base)?;
-    diagnose_burndown(root, policy_source, &target, current, checks)
+    diagnose_burndown(root, policy_source, &target, selection, current, checks)
 }
 
 fn run_maturation(
@@ -1147,6 +1205,7 @@ fn run_maturation(
     policy_source: &ResolvedPolicy,
     adoption_commit: Option<&str>,
     burndown_commit: Option<&str>,
+    selection: &SelectionOptions,
     current: &Diagnostics,
     checks: &mut Vec<Check>,
 ) -> Option<Burndown> {
@@ -1160,7 +1219,8 @@ fn run_maturation(
         strict: false,
         historical_checkpoint: true,
     };
-    let mut maturation = diagnose_burndown(root, policy_source, &target, current, checks)?;
+    let mut maturation =
+        diagnose_burndown(root, policy_source, &target, selection, current, checks)?;
     maturation.base_ref = "adoption".into();
     Some(maturation)
 }
@@ -1214,10 +1274,11 @@ fn diagnose_burndown(
     root: &Path,
     policy_source: &ResolvedPolicy,
     target: &BurndownTarget,
+    selection: &SelectionOptions,
     current: &Diagnostics,
     checks: &mut Vec<Check>,
 ) -> Option<Burndown> {
-    let reference = capture_base_reference(root, policy_source, &target.base_ref);
+    let reference = capture_base_reference(root, policy_source, &target.base_ref, selection);
     let reference = match reference {
         Ok(reference) => reference,
         Err(error) => {
@@ -1226,7 +1287,7 @@ fn diagnose_burndown(
         }
     };
     let base_diagnostics = match reference.captured.as_ref() {
-        Some(captured) => match analyze_base_snapshot(captured, &target.base_ref) {
+        Some(captured) => match analyze_base_snapshot(captured, &target.base_ref, selection) {
             Ok(diagnostics) => Some(diagnostics),
             Err(error) => {
                 record_base_error(target.strict, error, checks);
@@ -1252,23 +1313,22 @@ fn capture_base_reference(
     root: &Path,
     policy_source: &ResolvedPolicy,
     base_ref: &str,
+    selection: &SelectionOptions,
 ) -> Result<crate::core::model::ReferenceSnapshot, String> {
     match policy_source {
         ResolvedPolicy::File(path) => {
-            input::git_ref_for_working_tree(root, base_ref, path, &SelectionOptions::default())
+            input::git_ref_for_working_tree(root, base_ref, path, selection)
         }
-        ResolvedPolicy::BuiltIn { text, .. } => input::git_ref_for_working_tree_with_policy_text(
-            root,
-            base_ref,
-            text,
-            &SelectionOptions::default(),
-        ),
+        ResolvedPolicy::BuiltIn { text, .. } => {
+            input::git_ref_for_working_tree_with_policy_text(root, base_ref, text, selection)
+        }
     }
 }
 
 fn analyze_base_snapshot(
     captured: &crate::core::model::CapturedInput,
     base_ref: &str,
+    selection: &SelectionOptions,
 ) -> Result<Diagnostics, String> {
     let report = analyze_captured(captured)?;
     if let Some(first) = report.errors.first() {
@@ -1278,7 +1338,11 @@ fn analyze_base_snapshot(
             first.message
         ));
     }
-    Ok(diagnostics_from_report(&report, CrapView::Comparable))
+    Ok(diagnostics_from_report_with_selection(
+        &report,
+        CrapView::Comparable,
+        selection,
+    ))
 }
 
 fn record_base_error(strict: bool, error: String, checks: &mut Vec<Check>) {
@@ -1386,7 +1450,22 @@ fn diagnose_scan(captured: &CapturedInput, checks: &mut Vec<Check>) -> Option<Re
     }
 }
 
-pub(crate) fn diagnostics_from_report(report: &Report, view: CrapView) -> Diagnostics {
+fn in_scope_smell(result: &crate::report::SmellResult, selection: &SelectionOptions) -> bool {
+    match result.state {
+        crate::report::SmellState::Excluded => false,
+        crate::report::SmellState::NotApplicable => {
+            selection.is_default()
+                || selection.includes_smell_metadata(&result.smell_id, &result.category)
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn diagnostics_from_report_with_selection(
+    report: &Report,
+    view: CrapView,
+    selection: &SelectionOptions,
+) -> Diagnostics {
     let (hidden, shown): (Vec<&Finding>, Vec<&Finding>) = report
         .evidence
         .findings
@@ -1403,10 +1482,29 @@ pub(crate) fn diagnostics_from_report(report: &Report, view: CrapView) -> Diagno
         count(|finding| matches!(finding.status.as_str(), "indicator" | "reported_by_role"));
     let signals: Vec<_> = shown.into_iter().map(FindingSignal::from_finding).collect();
     let smells = summarize_smells(&signals);
-    let categories = summarize_categories(&report.smell_results, &smells);
+    let scoped_results: Vec<_> = report
+        .smell_results
+        .iter()
+        .filter(|result| in_scope_smell(result, selection))
+        .collect();
+    let categories = summarize_categories(&scoped_results, &smells);
     let hotspots = summarize_hotspots(&signals);
     let scanned_files = report.scanned_files.len();
     let score = health_score(scanned_files, blocking_findings, review_signals);
+    let (total_smells, not_applicable_smells) = if selection.is_default() {
+        (
+            report.summary.total_smell_patterns,
+            report.summary.not_applicable_smell_patterns,
+        )
+    } else {
+        (
+            scoped_results.len(),
+            scoped_results
+                .iter()
+                .filter(|result| result.state == crate::report::SmellState::NotApplicable)
+                .count(),
+        )
+    };
     Diagnostics {
         score,
         // A scan with errors skipped code, so no score can vouch for the whole tree.
@@ -1421,8 +1519,8 @@ pub(crate) fn diagnostics_from_report(report: &Report, view: CrapView) -> Diagno
         review_signals,
         // Count the rows the smell table shows, so a hidden CRAP estimate is not counted.
         matched_smells: smells.len(),
-        total_smells: report.summary.total_smell_patterns,
-        not_applicable_smells: report.summary.not_applicable_smell_patterns,
+        total_smells,
+        not_applicable_smells,
         estimated_crap_hidden,
         categories,
         smells,
@@ -1496,7 +1594,7 @@ fn ordered_category_keys<'a>(grouped: &BTreeMap<&'a str, Vec<&'a str>>) -> Vec<&
 }
 
 fn summarize_categories(
-    smell_results: &[crate::report::SmellResult],
+    smell_results: &[&crate::report::SmellResult],
     active: &[SmellDiagnostic],
 ) -> Vec<CategorySummary> {
     let active_by_smell: BTreeMap<&str, &SmellDiagnostic> =
@@ -1852,7 +1950,7 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
     });
     let burndown = report.burndown.as_ref().map(burndown_to_json);
     let maturation = report.maturation.as_ref().map(burndown_to_json);
-    json!({
+    let mut root = json!({
         "status": if exit_code(&report.checks) == 0 { "checks_passed" } else { "checks_failed" },
         "exit_code": exit_code(&report.checks),
         "checks": report
@@ -1864,7 +1962,13 @@ pub(crate) fn to_json(report: &DoctorReport) -> Value {
         "burndown": burndown,
         "maturation": maturation,
         "next_steps": report.next_steps,
-    })
+    });
+    if let Some(filter) = &report.filter
+        && let Some(object) = root.as_object_mut()
+    {
+        object.insert("filter".into(), json!(filter));
+    }
+    root
 }
 
 #[derive(Clone, Copy)]
@@ -1933,13 +2037,20 @@ fn health_bar(score: u8, palette: Palette) -> String {
 pub(crate) fn to_table(report: &DoctorReport, color: bool) -> String {
     let palette = Palette { color };
     let mut output = format!(
-        "{}\n\n{}\n",
+        "{}\n",
         palette.paint(
             "1;36",
             &format!("smells doctor v{}", env!("CARGO_PKG_VERSION"))
         ),
-        palette.paint("1", "Setup & Governance"),
     );
+    if let Some(filter) = &report.filter {
+        let _ = writeln!(
+            output,
+            "{}",
+            palette.paint("36", &format!("Filter: {filter}"))
+        );
+    }
+    let _ = writeln!(output, "\n{}", palette.paint("1", "Setup & Governance"));
     let id_width = report
         .checks
         .iter()
@@ -2614,10 +2725,7 @@ mod tests {
                 check("a", Status::Ok, "fine"),
                 check("b", Status::Warn, "gap"),
             ],
-            diagnostics: None,
-            burndown: None,
-            maturation: None,
-            next_steps: Vec::new(),
+            ..DoctorReport::default()
         };
         assert_eq!(exit_code(&warned.checks), 0);
         assert_eq!(
@@ -2647,10 +2755,7 @@ mod tests {
         assert!(colored.contains("\x1b[33m!\x1b[0m"), "{colored}");
         let failed = DoctorReport {
             checks: vec![check("c", Status::Error, "broken")],
-            diagnostics: None,
-            burndown: None,
-            maturation: None,
-            next_steps: Vec::new(),
+            ..DoctorReport::default()
         };
         assert_eq!(exit_code(&failed.checks), 2);
         assert_eq!(to_json(&failed)["status"], "checks_failed");
@@ -2697,6 +2802,7 @@ mod tests {
     #[test]
     fn diagnostics_render_compact_smell_and_hotspot_tables_in_priority_order() {
         let report = DoctorReport {
+            filter: None,
             checks: vec![check("policy", Status::Ok, "ok")],
             diagnostics: Some(Diagnostics {
                 score: 80,
@@ -2775,6 +2881,7 @@ mod tests {
     #[test]
     fn clean_diagnostics_omit_smell_and_hotspot_tables() {
         let clean = DoctorReport {
+            filter: None,
             checks: vec![check("policy", Status::Ok, "ok")],
             diagnostics: Some(Diagnostics {
                 score: 100,
@@ -2905,8 +3012,7 @@ mod tests {
             checks: vec![check("policy", Status::Ok, "ok")],
             diagnostics: Some(current),
             burndown: Some(burndown),
-            maturation: None,
-            next_steps: Vec::new(),
+            ..DoctorReport::default()
         };
         let table = to_table(&report, false);
         assert!(
@@ -3410,11 +3516,8 @@ mod tests {
         );
 
         let report = DoctorReport {
-            checks: Vec::new(),
-            diagnostics: None,
-            burndown: None,
-            maturation: None,
             next_steps: steps,
+            ..DoctorReport::default()
         };
         assert!(to_table(&report, false).ends_with("\nNext steps\n  1. smells check --path app\n"));
         assert_eq!(
@@ -3544,11 +3647,8 @@ mod tests {
         let mut maturation = empty_burndown("adoption", true);
         maturation.base_commit = "1234567890".into();
         let mat = DoctorReport {
-            checks: Vec::new(),
-            diagnostics: None,
-            burndown: None,
             maturation: Some(maturation),
-            next_steps: Vec::new(),
+            ..DoctorReport::default()
         };
         assert!(
             to_table(&mat, false).contains("Maturation since adoption (1234567)\n"),
@@ -4031,6 +4131,92 @@ mod tests {
             "{:?}",
             file_report.checks
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_filters_categories_and_smells_without_seeding_burn_rate_ledger() {
+        let dir = std::env::temp_dir().join(format!("smells-doctor-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("quality-policy.json"), RUST_STARTER_POLICY).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn wide(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\n\
+             fn dead_fn() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-C", &dir.to_string_lossy()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let bloaters = SelectionOptions {
+            only_groups: vec!["bloaters".into()],
+            ..SelectionOptions::default()
+        };
+        let report = diagnose_with_selection(&dir, None, None, None, &bloaters);
+        assert_eq!(report.filter.as_deref(), Some("bloaters"));
+        let diag = report.diagnostics.as_ref().unwrap();
+        assert_eq!(diag.total_smells, 5);
+        assert_eq!(diag.not_applicable_smells, 0);
+        assert_eq!(diag.categories.len(), 1);
+        assert_eq!(diag.categories[0].category, "bloaters");
+        assert!(
+            diag.smells
+                .iter()
+                .any(|row| row.smell == "Long Parameter List")
+        );
+        assert!(!diag.smells.iter().any(|row| row.smell == "Dead Code"));
+        assert!(
+            report
+                .next_steps
+                .iter()
+                .any(|step| step.contains("--bloaters")),
+            "{:?}",
+            report.next_steps
+        );
+        let table = to_table(&report, false);
+        assert!(table.contains("Filter: bloaters\n"), "{table}");
+        assert_eq!(to_json(&report)["filter"], "bloaters");
+        // Filtered doctor runs must never seed `.git/smells/burn-rate.jsonl`.
+        assert!(!dir.join(".git/smells/burn-rate.jsonl").exists());
+
+        // OO Abusers includes the 1 Rust not-applicable smell (refused-bequest) and excludes others.
+        let oo = SelectionOptions {
+            only_groups: vec!["object-orientation-abusers".into()],
+            ..SelectionOptions::default()
+        };
+        let oo_report = diagnose_with_selection(&dir, None, None, None, &oo);
+        let oo_diag = oo_report.diagnostics.as_ref().unwrap();
+        assert_eq!(oo_diag.total_smells, 4);
+        assert_eq!(oo_diag.not_applicable_smells, 1);
+
+        // Single smell filter scopes total_smells to 1.
+        let single = SelectionOptions {
+            only_smells: vec!["long-parameter-list".into()],
+            ..SelectionOptions::default()
+        };
+        let single_report = diagnose_with_selection(&dir, None, None, None, &single);
+        let single_diag = single_report.diagnostics.as_ref().unwrap();
+        assert_eq!(single_diag.total_smells, 1);
+        assert_eq!(single_diag.not_applicable_smells, 0);
+        assert_eq!(single_diag.blocking_findings, 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

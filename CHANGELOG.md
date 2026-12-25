@@ -4,6 +4,26 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- Category and smell filtering now works consistently across `smells doctor`,
+  `smells check`, `smells policy show`, and `smells init --hook`: pass category
+  shorthands (`--bloaters`, `--oo-abusers` / `--object-orientation-abusers`,
+  `--change-preventers`, `--dispensables`, `--couplers`), `--category NAME`, or
+  `--smell NAME` (repeatable, fail-closed on unknown names). Filtered `doctor`
+  runs show `Filter: ...`, scope the category scorecard and `Next steps` to the
+  selected smells, and never pollute `.git/smells/burn-rate.jsonl`; filtered
+  `init --hook` writes the chosen filter flags directly into
+  `.git/hooks/pre-commit`.
+- Upgraded `smells check` terminal output with clear section spacing, visual
+  status badges (`✓` / `✗`), multi-line bulleted `Lifetime burn rate`
+  (`• Blockers`, `• Review`, `• Trend`), a titled `Blocking findings` section,
+  and TTY color styling (respecting `NO_COLOR` and `CLICOLOR_FORCE`), while
+  keeping `smells-findings.log` 100% lossless and preserving greppable lines
+  (`Scan summary | ...`, `Finding Log: ...`).
+- Expanded `smells --help` (and subcommand `--help`) to explain what `smells`
+  is, contrast `smells doctor` vs. `smells check`, list all 5 categories and
+  all 23 canonical smell IDs, break down every component of a finding and the
+  lossless Finding Log, and document category/smell filter flags and the
+  pre-commit hook workflow.
 - `smells doctor` records the historical `base_files` count on backfilled base and
   adoption snapshots in `.git/smells/burn-rate.jsonl` instead of the current file
   count, and reports non-UTF-8 source files and empty-corpus capture failures

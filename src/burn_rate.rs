@@ -470,23 +470,69 @@ pub(crate) fn trajectory_between(
     }
 }
 
-/// The one-line terminal trajectory, led by `label` (the check summary says
+fn paint_ansi(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn delta_ansi_code(delta: isize) -> &'static str {
+    match delta.cmp(&0) {
+        Ordering::Less => "32",
+        Ordering::Greater => "31",
+        Ordering::Equal => "2",
+    }
+}
+
+fn trend_ansi_code(trend: &str) -> &'static str {
+    match trend {
+        "Improving" => "32",
+        "Growing debt" => "31",
+        _ => "2",
+    }
+}
+
+/// Multi-line terminal trajectory block, led by `label` (the check summary says
 /// whether it is the lifetime trend or a blocked commit's projection).
-pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory, label: &str) -> String {
+pub(crate) fn format_terminal_block(
+    trajectory: &BurnRateTrajectory,
+    label: &str,
+    color: bool,
+) -> String {
     let short_commit: String = trajectory.origin_commit.chars().take(7).collect();
     let span = format_span(trajectory.commits_elapsed, trajectory.days_elapsed);
-    let blockers = format_transition(
-        trajectory.origin_blocking,
-        trajectory.current_blocking,
-        trajectory.blocking_delta,
-        trajectory.blocking_percent_change,
+    let header = paint_ansi(
+        color,
+        "1",
+        &format!(
+            "{label} (since {} {short_commit}, {span})",
+            trajectory.origin_label
+        ),
     );
-    let review = format_transition(
-        trajectory.origin_review,
-        trajectory.current_review,
-        trajectory.review_delta,
-        trajectory.review_percent_change,
+    let bullet = paint_ansi(color, "2", "•");
+    let blockers = paint_ansi(
+        color,
+        delta_ansi_code(trajectory.blocking_delta),
+        &format_transition(
+            trajectory.origin_blocking,
+            trajectory.current_blocking,
+            trajectory.blocking_delta,
+            trajectory.blocking_percent_change,
+        ),
     );
+    let review = paint_ansi(
+        color,
+        delta_ansi_code(trajectory.review_delta),
+        &format_transition(
+            trajectory.origin_review,
+            trajectory.current_review,
+            trajectory.review_delta,
+            trajectory.review_percent_change,
+        ),
+    );
+    let trend = paint_ansi(color, trend_ansi_code(trajectory.trend), trajectory.trend);
     let pace = format_pace_for_deltas(
         trajectory.blocking_delta,
         trajectory.current_blocking,
@@ -501,8 +547,7 @@ pub(crate) fn format_terminal_line(trajectory: &BurnRateTrajectory, label: &str)
         format!(" · {pace}")
     };
     format!(
-        "{label} (since {} {short_commit}, {span}): Blockers {blockers} · Review {review} · {}{pace_suffix}",
-        trajectory.origin_label, trajectory.trend
+        "{header}\n  {bullet} Blockers {blockers}\n  {bullet} Review   {review}\n  {bullet} Trend    {trend}{pace_suffix}"
     )
 }
 
@@ -646,11 +691,22 @@ mod tests {
         assert_eq!(trajectory.review_percent_change, Some(-33));
         assert_eq!(trajectory.trend, "Improving");
 
-        let terminal = format_terminal_line(&trajectory, "Burn rate");
+        let terminal = format_terminal_block(&trajectory, "Burn rate", false);
         assert_eq!(
             terminal,
-            "Burn rate (since adoption 56e1659, across 4 commits (14d)): Blockers 700 -> 300 (-400, -57%) · Review 120 -> 80 (-40, -33%) · Improving · ~100.0 blockers burned/commit (~200.0/week) · ~3 commits to 0 blockers at this pace"
+            "Burn rate (since adoption 56e1659, across 4 commits (14d))\n  • Blockers 700 -> 300 (-400, -57%)\n  • Review   120 -> 80 (-40, -33%)\n  • Trend    Improving · ~100.0 blockers burned/commit (~200.0/week) · ~3 commits to 0 blockers at this pace"
         );
+        let colored = format_terminal_block(&trajectory, "Burn rate", true);
+        assert!(colored.contains("\x1b[1mBurn rate"), "{colored}");
+        assert!(
+            colored.contains("\x1b[32m700 -> 300 (-400, -57%)\x1b[0m"),
+            "{colored}"
+        );
+        assert!(
+            colored.contains("\x1b[32m120 -> 80 (-40, -33%)\x1b[0m"),
+            "{colored}"
+        );
+        assert!(colored.contains("\x1b[32mImproving\x1b[0m"), "{colored}");
         let log_line = format_finding_log_line(&trajectory);
         assert!(
             log_line.starts_with("Burn rate | origin: adoption (56e1659) | commits: 4 | days: 14 | trend: Improving | score: 25 -> 70 (+45)"),
@@ -662,8 +718,22 @@ mod tests {
         );
 
         let steady = trajectory_between("adoption", &origin, &origin, 0, 0);
-        assert!(!format_terminal_line(&steady, "Burn rate").contains("burned/commit"));
+        assert!(!format_terminal_block(&steady, "Burn rate", false).contains("burned/commit"));
+        assert!(
+            format_terminal_block(&steady, "Burn rate", true)
+                .contains("\x1b[2m700 -> 700 (+0)\x1b[0m")
+        );
         assert!(!format_finding_log_line(&steady).contains("| pace:"));
+        let regressed = trajectory_between("adoption", &current, &origin, 2, 0);
+        let regressed_color = format_terminal_block(&regressed, "Burn rate", true);
+        assert!(
+            regressed_color.contains("\x1b[31m300 -> 700 (+400, +133%)\x1b[0m"),
+            "{regressed_color}"
+        );
+        assert!(
+            regressed_color.contains("\x1b[31mGrowing debt\x1b[0m"),
+            "{regressed_color}"
+        );
     }
 
     fn make_test_report(

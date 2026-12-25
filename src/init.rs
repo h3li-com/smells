@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use crate::{doctor, input};
+use crate::{doctor, input, policy};
 
 mod preflight;
 
@@ -20,12 +20,13 @@ use preflight::Preflight;
 const DEFAULT_POLICY_FILE: &str = "quality-policy.json";
 const GITIGNORE_ARTIFACTS: [&str; 3] = ["smells-findings.log", "smells-report.json", "lcov.info"];
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct InitOptions {
     pub path: PathBuf,
     pub rule_pack: Option<String>,
     pub hook: bool,
     pub force: bool,
+    pub selection: policy::SelectionOptions,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,15 +84,7 @@ pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
     let policy_name = policy_file_name(&options.path)?;
     let (rule_pack, policy_text) =
         resolve_starter(&options.path, policy_name, options.rule_pack.as_deref())?;
-    let hook = if options.hook {
-        Some(install_pre_commit_hook(
-            &options.path,
-            policy_name,
-            options.force,
-        )?)
-    } else {
-        None
-    };
+    let hook = maybe_install_hook(options, rule_pack, policy_name, policy_text)?;
     let policy_path = options.path.join(policy_name);
     let policy_action = write_policy(&policy_path, policy_text, options.force)?;
     let (kept_policy_error, preflight) = match policy_action {
@@ -111,6 +104,27 @@ pub(crate) fn apply(options: &InitOptions) -> Result<InitOutcome, String> {
         hook,
         preflight,
     })
+}
+
+fn maybe_install_hook(
+    options: &InitOptions,
+    rule_pack: &str,
+    policy_name: &str,
+    policy_text: &str,
+) -> Result<Option<HookOutcome>, String> {
+    if !options.selection.is_default() {
+        if !options.hook {
+            return Err(
+                "category and smell filters on `smells init` require --hook (filters are written into the pre-commit hook)".into(),
+            );
+        }
+        validate_init_selection(rule_pack, policy_text, &options.selection)?;
+    }
+    if !options.hook {
+        return Ok(None);
+    }
+    let filter_flags = selection_flags(&options.selection);
+    install_pre_commit_hook(&options.path, policy_name, &filter_flags, options.force).map(Some)
 }
 
 fn preflight_error(outcome: &InitOutcome) -> Option<&str> {
@@ -292,6 +306,23 @@ fn repo_relative_policy(root: &Path, policy_name: &str) -> Option<String> {
     Some(rel.join(policy_name).to_string_lossy().replace('\\', "/"))
 }
 
+fn validate_init_selection(
+    rule_pack: &str,
+    policy_text: &str,
+    selection: &policy::SelectionOptions,
+) -> Result<(), String> {
+    let registry = policy::registry(rule_pack)?;
+    policy::parse_with_selection(policy_text, &registry, selection).map(|_| ())
+}
+
+fn selection_flags(selection: &policy::SelectionOptions) -> String {
+    let mut flags = String::new();
+    for arg in selection.cli_args() {
+        let _ = write!(flags, " {}", doctor::shell_word(&arg));
+    }
+    flags
+}
+
 fn policy_flag(policy_rel: Option<&str>) -> String {
     match policy_rel {
         Some(rel) => format!(" --policy {}", doctor::shell_word(rel)),
@@ -299,21 +330,24 @@ fn policy_flag(policy_rel: Option<&str>) -> String {
     }
 }
 
-fn hook_command(policy_rel: Option<&str>) -> String {
+fn hook_command(policy_rel: Option<&str>, filter_flags: &str) -> String {
     format!(
-        "smells check --staged{} --base HEAD",
+        "smells check --staged{}{filter_flags} --base HEAD",
         policy_flag(policy_rel)
     )
 }
 
-fn hook_body(policy_rel: Option<&str>) -> String {
-    let flag = policy_flag(policy_rel);
+fn hook_body(policy_rel: Option<&str>, filter_flags: &str) -> String {
+    let flag = format!("{}{filter_flags}", policy_flag(policy_rel));
     format!(
         "if git rev-parse --verify HEAD >/dev/null 2>&1; then\n    smells check --staged{flag} --base HEAD\nelse\n    smells check --staged{flag}\nfi"
     )
 }
 
-fn hook_already_runs(existing: &str, policy_rel: Option<&str>) -> bool {
+fn hook_already_runs(existing: &str, policy_rel: Option<&str>, filter_flags: &str) -> bool {
+    if !filter_flags.is_empty() {
+        return existing.contains(&hook_command(policy_rel, filter_flags));
+    }
     match policy_rel {
         Some(rel) => existing.contains(&format!("--policy {}", doctor::shell_word(rel))),
         None => existing.contains("smells"),
@@ -323,42 +357,58 @@ fn hook_already_runs(existing: &str, policy_rel: Option<&str>) -> bool {
 fn install_pre_commit_hook(
     root: &Path,
     policy_name: &str,
+    filter_flags: &str,
     force: bool,
 ) -> Result<HookOutcome, String> {
     let hook_path = git_pre_commit_hook_path(root)?;
     let policy_rel = repo_relative_policy(root, policy_name);
-    let command = hook_command(policy_rel.as_deref());
+    let command = hook_command(policy_rel.as_deref(), filter_flags);
     if !hook_path.exists() {
-        return create_new_hook(hook_path, policy_rel.as_deref(), command);
+        return create_new_hook(hook_path, policy_rel.as_deref(), filter_flags, command);
     }
     let existing = fs::read_to_string(&hook_path)
         .map_err(|error| format!("cannot read {}: {error}", hook_path.display()))?;
-    if hook_already_runs(&existing, policy_rel.as_deref()) {
+    if hook_already_runs(&existing, policy_rel.as_deref(), filter_flags) {
         return Ok(HookOutcome {
             path: hook_path,
             action: HookAction::AlreadyConfigured,
             command,
         });
     }
-    if !force && !existing.contains("smells") {
+    if !force && (!existing.contains("smells") || policy_rel.is_none()) {
+        let reason = if existing.contains("smells") {
+            "already runs smells with a different command"
+        } else {
+            "already exists and does not mention smells"
+        };
         return Err(format!(
-            "{} already exists and does not mention smells; add `{command}` to it or rerun with --force to append",
+            "{} {reason}; update it to `{command}` or rerun with --force to append",
             hook_path.display()
         ));
     }
-    append_to_existing_hook(hook_path, existing, policy_rel.as_deref(), command)
+    append_to_existing_hook(
+        hook_path,
+        existing,
+        policy_rel.as_deref(),
+        filter_flags,
+        command,
+    )
 }
 
 fn create_new_hook(
     hook_path: PathBuf,
     policy_rel: Option<&str>,
+    filter_flags: &str,
     command: String,
 ) -> Result<HookOutcome, String> {
     if let Some(parent) = hook_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    let script = format!("#!/bin/sh\nset -eu\n{}\n", hook_body(policy_rel));
+    let script = format!(
+        "#!/bin/sh\nset -eu\n{}\n",
+        hook_body(policy_rel, filter_flags)
+    );
     fs::write(&hook_path, script)
         .map_err(|error| format!("cannot write {}: {error}", hook_path.display()))?;
     make_executable(&hook_path)?;
@@ -373,12 +423,13 @@ fn append_to_existing_hook(
     hook_path: PathBuf,
     mut updated: String,
     policy_rel: Option<&str>,
+    filter_flags: &str,
     command: String,
 ) -> Result<HookOutcome, String> {
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    let body = hook_body(policy_rel);
+    let body = hook_body(policy_rel, filter_flags);
     let _ = writeln!(updated, "\n# smells pre-commit gate\n{body}");
     fs::write(&hook_path, updated)
         .map_err(|error| format!("cannot write {}: {error}", hook_path.display()))?;
@@ -538,13 +589,14 @@ pub(crate) fn format_outcome(outcome: &InitOutcome, options: &InitOptions) -> St
         );
         return out;
     }
+    let filter_args = selection_flags(&options.selection);
     let _ = writeln!(
         out,
-        "  1. smells doctor{path_arg}          # check codebase health and smell burn rate"
+        "  1. smells doctor{path_arg}{filter_args}          # check codebase health and smell burn rate"
     );
     let _ = writeln!(
         out,
-        "  2. smells check{path_arg}           # run the full scan and write smells-findings.log"
+        "  2. smells check{path_arg}{filter_args}           # run the full scan and write smells-findings.log"
     );
     if outcome.hook.is_none() {
         let _ = writeln!(
@@ -630,9 +682,7 @@ mod tests {
         fs::write(dir.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
         let options = InitOptions {
             path: dir.clone(),
-            rule_pack: None,
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         };
         let first = apply(&options).unwrap();
         assert_eq!(first.rule_pack, "python-v1");
@@ -676,9 +726,8 @@ mod tests {
             &forced,
             &InitOptions {
                 path: PathBuf::from("."),
-                rule_pack: None,
-                hook: false,
                 force: true,
+                ..InitOptions::default()
             },
         );
         assert!(forced_text.contains("overwrote "), "{forced_text}");
@@ -692,6 +741,7 @@ mod tests {
             rule_pack: rule_pack.map(str::to_owned),
             hook: true,
             force,
+            selection: policy::SelectionOptions::default(),
         }
     }
 
@@ -756,9 +806,7 @@ mod tests {
         let dir = temp_dir("errors");
         let missing_err = apply(&InitOptions {
             path: dir.join("missing"),
-            rule_pack: None,
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         })
         .unwrap_err();
         assert!(missing_err.contains("is not a directory"), "{missing_err}");
@@ -766,17 +814,14 @@ mod tests {
         let bad_pack = apply(&InitOptions {
             path: dir.clone(),
             rule_pack: Some("go-v1".into()),
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         })
         .unwrap_err();
         assert!(bad_pack.contains("unknown rule pack"), "{bad_pack}");
 
         let unknown_dir = apply(&InitOptions {
             path: dir.clone(),
-            rule_pack: None,
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         })
         .unwrap_err();
         assert!(
@@ -791,9 +836,7 @@ mod tests {
         fs::write(dir.join("web/package.json"), "{}").unwrap();
         let mono_err = apply(&InitOptions {
             path: dir.clone(),
-            rule_pack: None,
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         })
         .unwrap_err();
         assert!(
@@ -806,8 +849,7 @@ mod tests {
         let explicit = apply(&InitOptions {
             path: dir.clone(),
             rule_pack: Some("typescript-v1".into()),
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         })
         .unwrap();
         assert_eq!(explicit.rule_pack, "typescript-v1");
@@ -849,9 +891,7 @@ mod tests {
         fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
         let outcome = apply(&InitOptions {
             path: dir.clone(),
-            rule_pack: None,
-            hook: false,
-            force: false,
+            ..InitOptions::default()
         })
         .unwrap();
         assert_eq!(
@@ -863,9 +903,7 @@ mod tests {
         assert_eq!(
             run(&InitOptions {
                 path: dir.clone(),
-                rule_pack: None,
-                hook: false,
-                force: false,
+                ..InitOptions::default()
             }),
             Ok(0)
         );
@@ -876,9 +914,9 @@ mod tests {
         fs::write(&hook_path, "").unwrap();
         let appended = apply(&InitOptions {
             path: dir.clone(),
-            rule_pack: None,
             hook: true,
             force: true,
+            ..InitOptions::default()
         })
         .unwrap();
         assert_eq!(appended.hook.as_ref().unwrap().action, HookAction::Appended);
@@ -919,13 +957,7 @@ mod tests {
         )
         .unwrap();
 
-        let api = apply(&InitOptions {
-            path: dir.join("api"),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap();
+        let api = apply(&hook_opts(&dir.join("api"), None, false)).unwrap();
         let api_hook = api.hook.as_ref().unwrap();
         assert_eq!(api_hook.action, HookAction::Created);
         assert_eq!(
@@ -939,28 +971,15 @@ mod tests {
         assert!(script.contains("smells check --staged --policy api/quality-policy.json\n"));
 
         // Second subproject appends to the existing smells hook without requiring --force.
-        let web = apply(&InitOptions {
-            path: dir.join("web"),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap();
+        let web_opts = hook_opts(&dir.join("web"), None, false);
+        let web = apply(&web_opts).unwrap();
         let web_hook = web.hook.as_ref().unwrap();
         assert_eq!(web_hook.action, HookAction::Appended);
         assert_eq!(
             web_hook.command,
             "smells check --staged --policy web/quality-policy.json --base HEAD"
         );
-        let formatted_web = format_outcome(
-            &web,
-            &InitOptions {
-                path: dir.join("web"),
-                rule_pack: None,
-                hook: true,
-                force: false,
-            },
-        );
+        let formatted_web = format_outcome(&web, &web_opts);
         assert!(
             formatted_web.contains(
                 "appended `smells check --staged --policy web/quality-policy.json --base HEAD`"
@@ -969,26 +988,14 @@ mod tests {
         );
 
         // Rerunning an already-wired subproject is idempotent.
-        let api_again = apply(&InitOptions {
-            path: dir.join("api"),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap();
+        let api_again = apply(&hook_opts(&dir.join("api"), None, false)).unwrap();
         assert_eq!(
             api_again.hook.as_ref().unwrap().action,
             HookAction::AlreadyConfigured
         );
 
         // Subproject paths with spaces are shell-quoted cleanly.
-        let svc = apply(&InitOptions {
-            path: dir.join("my svc"),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap();
+        let svc = apply(&hook_opts(&dir.join("my svc"), None, false)).unwrap();
         assert_eq!(svc.hook.as_ref().unwrap().action, HookAction::Appended);
         let full_script = fs::read_to_string(&api_hook.path).unwrap();
         assert!(
@@ -1000,13 +1007,7 @@ mod tests {
 
         // Unrelated foreign hook still fails closed and names the exact subproject command.
         fs::write(&api_hook.path, "#!/bin/sh\necho custom\n").unwrap();
-        let err = apply(&InitOptions {
-            path: dir.join("api"),
-            rule_pack: None,
-            hook: true,
-            force: false,
-        })
-        .unwrap_err();
+        let err = apply(&hook_opts(&dir.join("api"), None, false)).unwrap_err();
         assert!(
             err.contains("smells check --staged --policy api/quality-policy.json --base HEAD"),
             "{err}"
@@ -1106,6 +1107,85 @@ mod tests {
             err.contains("multiple policy files found")
                 && err.contains("quality-policy.json, smells-policy.json"),
             "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_hook_supports_category_and_smell_filters_and_fails_closed() {
+        let dir = temp_dir("hook-filters");
+        init_git(&dir);
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let bloaters = policy::SelectionOptions {
+            only_groups: vec!["bloaters".into()],
+            ..policy::SelectionOptions::default()
+        };
+        // Without --hook, filters fail closed.
+        let no_hook = apply(&InitOptions {
+            path: dir.clone(),
+            hook: false,
+            selection: bloaters.clone(),
+            ..InitOptions::default()
+        })
+        .unwrap_err();
+        assert!(no_hook.contains("require --hook"), "{no_hook}");
+        assert!(!dir.join("quality-policy.json").exists());
+
+        // Unknown smell fails closed before writing hook or policy.
+        let bad_smell = apply(&InitOptions {
+            path: dir.clone(),
+            hook: true,
+            selection: policy::SelectionOptions {
+                only_smells: vec!["not-a-smell".into()],
+                ..policy::SelectionOptions::default()
+            },
+            ..InitOptions::default()
+        })
+        .unwrap_err();
+        assert!(bad_smell.contains("unknown smell"), "{bad_smell}");
+        assert!(!dir.join(".git/hooks/pre-commit").exists());
+
+        // With --hook --bloaters, writes the filtered pre-commit hook and matching next steps.
+        let opts = InitOptions {
+            path: dir.clone(),
+            hook: true,
+            selection: bloaters,
+            ..InitOptions::default()
+        };
+        let created = apply(&opts).unwrap();
+        let hook = created.hook.as_ref().unwrap();
+        assert_eq!(hook.action, HookAction::Created);
+        assert_eq!(hook.command, "smells check --staged --bloaters --base HEAD");
+        let script = fs::read_to_string(&hook.path).unwrap();
+        assert!(script.contains("smells check --staged --bloaters --base HEAD"));
+        assert!(script.contains("smells check --staged --bloaters\n"));
+        let summary = format_outcome(&created, &opts);
+        assert!(summary.contains("smells doctor --path "), "{summary}");
+        assert!(summary.contains(" --bloaters"), "{summary}");
+
+        // Rerunning with the same filter is idempotent.
+        let again = apply(&opts).unwrap();
+        assert_eq!(
+            again.hook.as_ref().unwrap().action,
+            HookAction::AlreadyConfigured
+        );
+
+        // Switching to a different root filter without --force fails closed.
+        let other = apply(&InitOptions {
+            path: dir.clone(),
+            hook: true,
+            selection: policy::SelectionOptions {
+                only_groups: vec!["couplers".into()],
+                ..policy::SelectionOptions::default()
+            },
+            ..InitOptions::default()
+        })
+        .unwrap_err();
+        assert!(
+            other.contains("already runs smells with a different command"),
+            "{other}"
         );
 
         let _ = fs::remove_dir_all(&dir);
