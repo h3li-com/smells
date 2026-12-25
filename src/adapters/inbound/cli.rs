@@ -2965,15 +2965,57 @@ mod tests {
             command(&arguments(&["catalog", "--help"])),
             Ok(Command::Help(HelpTopic::Catalog))
         ));
+    }
+
+    #[test]
+    fn catalog_and_help_formatting_align_categories_and_style_every_line_kind() {
         let cat_plain = format_catalog("rust-v1", false).unwrap();
         assert!(cat_plain.contains("smells catalog (rust-v1"), "{cat_plain}");
-        assert!(cat_plain.contains("long-method"), "{cat_plain}");
-        assert!(cat_plain.contains("not applicable in rust"), "{cat_plain}");
+        assert!(
+            cat_plain.contains(
+                "  long-method          Long Method\n    rust.function_lines, rust.function_crap\n"
+            ),
+            "{cat_plain}"
+        );
+        assert!(
+            cat_plain
+                .contains("  long-parameter-list  Long Parameter List  rust.function_arguments\n"),
+            "{cat_plain}"
+        );
+        assert!(
+            cat_plain.contains("  refused-bequest    Refused Bequest  not applicable in rust\n"),
+            "{cat_plain}"
+        );
+        assert!(
+            cat_plain.contains("  alternative-classes-with-different-interfaces  Alternative Classes with Different Interfaces\n    rust.alternative_interfaces, rust.port_conformance\n"),
+            "{cat_plain}"
+        );
+        let bloaters_section = cat_plain
+            .split("Object-Orientation Abusers")
+            .next()
+            .unwrap();
+        assert!(
+            !bloaters_section.contains("feature-envy"),
+            "{bloaters_section}"
+        );
         let cat_color = format_catalog("python-v1", true).unwrap();
         assert!(
             cat_color.contains("\x1b[1;36msmells catalog (python-v1"),
             "{cat_color}"
         );
+        assert_eq!(style_help_line(0, "title"), "\x1b[1;36mtitle\x1b[0m");
+        assert_eq!(style_help_line(1, ""), "");
+        assert_eq!(
+            style_help_line(1, "What is smells?"),
+            "\x1b[1mWhat is smells?\x1b[0m"
+        );
+        assert_eq!(style_help_line(1, "Commands:"), "\x1b[1mCommands:\x1b[0m");
+        assert_eq!(style_help_line(1, "  Indented:"), "  Indented:");
+        assert_eq!(
+            style_help_line(1, "  --bloaters"),
+            "\x1b[36m  --bloaters\x1b[0m"
+        );
+        assert_eq!(style_help_line(1, "plain text"), "plain text");
         assert!(format_help(HelpTopic::Overview, true).contains("\x1b[1;36msmells"));
         assert_eq!(format_help(HelpTopic::Catalog, false), HELP_CATALOG);
     }

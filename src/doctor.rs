@@ -4409,11 +4409,53 @@ mod tests {
             ..DoctorReport::default()
         };
         let colored = to_table(&bd_report, true);
-        assert!(colored.contains("\n              "), "{colored}");
+        assert!(colored.contains("\n              columns"), "{colored}");
         assert!(colored.contains("•\x1b[0m Score"), "{colored}");
         assert!(colored.contains("•\x1b[0m Blockers 4 -> 2"), "{colored}");
         assert!(colored.contains("•\x1b[0m Ignored  2 -> 1"), "{colored}");
         assert!(colored.contains("•\x1b[0m Files    10 -> 12"), "{colored}");
-        assert!(colored.contains("•\x1b[0m Trend"), "{colored}");
+        assert!(colored.contains("\x1b[32mImproving\x1b[0m"), "{colored}");
+
+        // Ignored and Files bullets appear only when non-zero/changed, and all trend colors match.
+        let mut minimal = empty_burndown("HEAD~1", true);
+        minimal.base_commit = "abcdef1234".into();
+        minimal.current_files = 5; // base_files == 0 must NOT show Files bullet.
+        let steady = to_table(
+            &DoctorReport {
+                burndown: Some(minimal),
+                ..DoctorReport::default()
+            },
+            true,
+        );
+        assert!(!steady.contains("Ignored"), "{steady}");
+        assert!(!steady.contains("Files"), "{steady}");
+        assert!(steady.contains("\x1b[2mHolding steady\x1b[0m"), "{steady}");
+
+        let mut base_only_ignored = empty_burndown("HEAD~1", true);
+        base_only_ignored.base_ignored = 1;
+        base_only_ignored.blocking_delta = 1;
+        let regressed = to_table(
+            &DoctorReport {
+                burndown: Some(base_only_ignored),
+                ..DoctorReport::default()
+            },
+            true,
+        );
+        assert!(regressed.contains("Ignored  1 -> 0"), "{regressed}");
+        assert!(
+            regressed.contains("\x1b[31mGrowing debt\x1b[0m"),
+            "{regressed}"
+        );
+
+        let mut curr_only_ignored = empty_burndown("HEAD~1", true);
+        curr_only_ignored.current_ignored = 1;
+        let curr_ign = to_table(
+            &DoctorReport {
+                burndown: Some(curr_only_ignored),
+                ..DoctorReport::default()
+            },
+            true,
+        );
+        assert!(curr_ign.contains("Ignored  0 -> 1"), "{curr_ign}");
     }
 }

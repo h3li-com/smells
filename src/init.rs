@@ -1254,7 +1254,14 @@ mod tests {
         assert!(script.contains("smells check --staged --bloaters\n"));
         let summary = format_outcome(&created, &opts);
         assert!(summary.contains("smells doctor --path "), "{summary}");
-        assert!(summary.contains(" --bloaters"), "{summary}");
+        assert!(
+            summary.contains("--bloaters  # check codebase health"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("--bloaters   # run the full scan"),
+            "{summary}"
+        );
         let colored = format_outcome_styled(&created, &opts, true);
         assert!(
             colored.contains("\x1b[1;36msmells init (rust-v1)\x1b[0m"),
