@@ -1183,7 +1183,7 @@ fn seed_burn_rate_ledger(
             rule_pack: rule_pack.to_owned(),
             scope: crate::burn_rate::ledger_scope(root),
             score: base.base_score,
-            scanned_files: diagnostics.scanned_files,
+            scanned_files: base.base_files,
             blocking: base.base_blocking,
             review: base.base_review,
             ignored: base.base_ignored,
@@ -3934,11 +3934,13 @@ mod tests {
         fs::write(dir.join("src/lib.rs"), "pub fn dirty()->u8{1}\n").unwrap();
         let mut burn = empty_burndown("HEAD~1", true);
         burn.base_commit = sha2.to_owned();
+        burn.base_files = 7;
         seed_burn_rate_ledger(dir, "rust-v1", diag, Some(&burn), None, Some(sha1));
         let dirty_entries = crate::burn_rate::load_ledger(ledger_file);
         assert_eq!(dirty_entries.len(), 1);
         assert_eq!(dirty_entries[0].commit, sha2);
         assert_eq!(dirty_entries[0].rule_pack, "rust-v1");
+        assert_eq!(dirty_entries[0].scanned_files, 7);
         assert!(!dirty_entries[0].is_adoption);
 
         let _ = fs::remove_file(ledger_file);
