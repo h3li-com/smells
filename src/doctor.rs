@@ -509,8 +509,8 @@ pub(crate) fn diagnose_with_selection(
             (None, None, None, None)
         }
     };
-    append_governance_checks(root, &policy_file, &mut checks);
     let filter_args = selection.cli_args();
+    append_governance_checks_with_filters(root, &policy_file, &filter_args, &mut checks);
     let next_steps = match (&resolved, &diagnostics) {
         (Ok(policy_source), Some(diagnostics)) => next_steps_for_selection(
             root,
@@ -797,7 +797,17 @@ fn absolute_file(path: &Path) -> Option<PathBuf> {
 /// Agent instructions apply from the nearest folder that has them, up to the Git
 /// repository root, and GitHub reads CODEOWNERS only at that root, against paths
 /// relative to it.
+#[cfg(test)]
 fn append_governance_checks(root: &Path, policy_file: &Path, checks: &mut Vec<Check>) {
+    append_governance_checks_with_filters(root, policy_file, &[], checks);
+}
+
+fn append_governance_checks_with_filters(
+    root: &Path,
+    policy_file: &Path,
+    filter_args: &[String],
+    checks: &mut Vec<Check>,
+) {
     let folders = repository_folders(root);
     let nearest = |name: &str| {
         folders
@@ -833,7 +843,7 @@ fn append_governance_checks(root: &Path, policy_file: &Path, checks: &mut Vec<Ch
         checks.push(artifacts_check(&ignored));
     }
     if let Some(hooks) = pre_commit_hooks(root, repository) {
-        checks.push(pre_commit_check(&hooks));
+        checks.push(pre_commit_check_with_filters(&hooks, filter_args));
     }
 }
 
@@ -914,16 +924,27 @@ fn pre_commit_hooks(root: &Path, repository: &Path) -> Option<Vec<(String, Strin
     Some(hooks)
 }
 
+#[cfg(test)]
 pub(crate) fn pre_commit_check(hooks: &[(String, String)]) -> Check {
-    match hooks.iter().find(|(_, text)| text.contains("smells")) {
-        Some((path, _)) => check("pre_commit_hook", Status::Ok, format!("{path} runs smells")),
-        None => check(
-            "pre_commit_hook",
-            Status::Warn,
-            "no pre-commit hook runs smells; run `smells init --hook` to install \
-             `smells check --staged --base HEAD`",
-        ),
+    pre_commit_check_with_filters(hooks, &[])
+}
+
+fn pre_commit_check_with_filters(hooks: &[(String, String)], filter_args: &[String]) -> Check {
+    if let Some((path, _)) = hooks.iter().find(|(_, text)| text.contains("smells")) {
+        return check("pre_commit_hook", Status::Ok, format!("{path} runs smells"));
     }
+    let mut flags = String::new();
+    for arg in filter_args {
+        let _ = write!(flags, " {}", shell_word(arg));
+    }
+    check(
+        "pre_commit_hook",
+        Status::Warn,
+        format!(
+            "no pre-commit hook runs smells; run `smells init --hook{flags}` to install \
+             `smells check --staged{flags} --base HEAD`"
+        ),
+    )
 }
 
 /// The folders from `root` up to the Git repository root that holds it, nearest first,
@@ -975,7 +996,11 @@ fn diagnose_inputs(
             return (None, None, None, None);
         }
     };
-    checks.push(policy_check(policy_source, &captured));
+    checks.push(policy_check(
+        policy_source,
+        &captured,
+        options.selection.filter_label().as_deref(),
+    ));
     let coverage_file = attach_coverage(root, options.coverage_path, &mut captured, checks);
     checks.push(history_check(&captured.input.history));
     checks.push(suppression_check(&suppressions::parse(
@@ -1108,14 +1133,21 @@ fn coverage_check(file: Option<&str>, captured: &CapturedInput, hidden: usize) -
     }
 }
 
-fn policy_check(source: &ResolvedPolicy, captured: &crate::core::model::CapturedInput) -> Check {
+fn policy_check(
+    source: &ResolvedPolicy,
+    captured: &crate::core::model::CapturedInput,
+    filter: Option<&str>,
+) -> Check {
     let policy = &captured.input.policy;
+    let filter_note = filter
+        .map(|label| format!(" (filter: {label})"))
+        .unwrap_or_default();
     match source {
         ResolvedPolicy::File(_) => check(
             "policy",
             Status::Ok,
             format!(
-                "{} pinned to scanner {}, {}/{} rules active",
+                "{} pinned to scanner {}, {}/{} rules active{filter_note}",
                 captured.registry.rule_pack,
                 policy.scanner_version,
                 policy.resolved.active_rule_ids.len(),
@@ -1126,7 +1158,7 @@ fn policy_check(source: &ResolvedPolicy, captured: &crate::core::model::Captured
             "policy",
             Status::Warn,
             format!(
-                "no quality-policy.json found; using built-in {rule_pack} starter policy ({}/{} rules active)",
+                "no quality-policy.json found; using built-in {rule_pack} starter policy ({}/{} rules active{filter_note})",
                 policy.resolved.active_rule_ids.len(),
                 captured.registry.rules.len()
             ),
@@ -2034,6 +2066,33 @@ fn health_bar(score: u8, palette: Palette) -> String {
     )
 }
 
+/// Word-wraps `text` to `width` characters, indenting continuation lines with `indent` spaces.
+fn wrap_hanging(text: &str, width: usize, indent: usize) -> String {
+    let limit = width.max(36);
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let pad = " ".repeat(indent);
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut line_len = 0usize;
+    for word in text.split_whitespace() {
+        if line_len == 0 {
+            out.push_str(word);
+            line_len = word.len();
+        } else if line_len + 1 + word.len() <= limit {
+            out.push(' ');
+            out.push_str(word);
+            line_len += 1 + word.len();
+        } else {
+            out.push('\n');
+            out.push_str(&pad);
+            out.push_str(word);
+            line_len = word.len();
+        }
+    }
+    out
+}
+
 pub(crate) fn to_table(report: &DoctorReport, color: bool) -> String {
     let palette = Palette { color };
     let mut output = format!(
@@ -2057,13 +2116,19 @@ pub(crate) fn to_table(report: &DoctorReport, color: bool) -> String {
         .map(|check| check.id.len())
         .max()
         .unwrap_or(0);
+    let detail_indent = 6 + id_width;
+    let detail_width = 96usize.saturating_sub(detail_indent);
     for check in &report.checks {
+        let detail = if color {
+            wrap_hanging(&check.detail, detail_width, detail_indent)
+        } else {
+            check.detail.clone()
+        };
         let _ = writeln!(
             output,
-            "  {} {:<id_width$}  {}",
+            "  {} {:<id_width$}  {detail}",
             status_badge(check.status, palette),
             check.id,
-            check.detail,
         );
     }
     if let Some(diagnostics) = &report.diagnostics {
@@ -2398,30 +2463,113 @@ fn blocker_density(blocking: usize, files: usize) -> String {
     crate::burn_rate::format_tenths(tenths)
 }
 
+fn append_burndown_bullets(output: &mut String, burndown: &Burndown, palette: Palette) {
+    let bullet = palette.paint("2", "•");
+    let trend = burn_rate_trend(burndown);
+    let trend_color = match trend {
+        "Improving" => "32",
+        "Growing debt" => "31",
+        _ => "2",
+    };
+    let span = crate::burn_rate::format_span(burndown.commits_elapsed, burndown.days_elapsed);
+    let fmt_pct = |base: usize, delta: isize| match crate::burn_rate::percent_change(base, delta) {
+        Some(pct) => format!("{delta:+}, {pct:+}%"),
+        None => format!("{delta:+}"),
+    };
+    let _ = writeln!(
+        output,
+        "  {bullet} Score    {} -> {} ({})",
+        burndown.base_score,
+        burndown.current_score,
+        palette.delta(burndown.score_delta, 0, true),
+    );
+    let _ = writeln!(
+        output,
+        "  {bullet} Blockers {} -> {} ({})",
+        burndown.base_blocking,
+        burndown.current_blocking,
+        palette.paint(
+            delta_color(burndown.blocking_delta, false),
+            &fmt_pct(burndown.base_blocking, burndown.blocking_delta),
+        ),
+    );
+    let _ = writeln!(
+        output,
+        "  {bullet} Review   {} -> {} ({})",
+        burndown.base_review,
+        burndown.current_review,
+        palette.paint(
+            delta_color(burndown.review_delta, false),
+            &fmt_pct(burndown.base_review, burndown.review_delta),
+        ),
+    );
+    if burndown.base_ignored > 0 || burndown.current_ignored > 0 {
+        let _ = writeln!(
+            output,
+            "  {bullet} Ignored  {} -> {} ({})",
+            burndown.base_ignored,
+            burndown.current_ignored,
+            palette.delta(burndown.ignored_delta, 0, false),
+        );
+    }
+    if burndown.base_files > 0 && burndown.base_files != burndown.current_files {
+        let _ = writeln!(
+            output,
+            "  {bullet} Files    {} -> {} (blockers/100 files: {} -> {})",
+            burndown.base_files,
+            burndown.current_files,
+            blocker_density(burndown.base_blocking, burndown.base_files),
+            blocker_density(burndown.current_blocking, burndown.current_files),
+        );
+    }
+    let pace = crate::burn_rate::format_pace_for_deltas(
+        burndown.blocking_delta,
+        burndown.current_blocking,
+        burndown.review_delta,
+        burndown.current_review,
+        burndown.commits_elapsed,
+        burndown.days_elapsed,
+    );
+    let pace_suffix = if pace.is_empty() {
+        String::new()
+    } else {
+        format!(" · {pace}")
+    };
+    let _ = writeln!(
+        output,
+        "  {bullet} Trend    {} · {span}{pace_suffix}",
+        palette.paint(trend_color, trend),
+    );
+}
+
 fn append_burndown_table(
     output: &mut String,
     heading: &str,
     burndown: &Burndown,
     palette: Palette,
 ) {
-    let _ = write!(
-        output,
-        "\n{}\n  Score: {} -> {} ({}) · Blockers: {} -> {} ({}) · Review: {} -> {} ({}) · Ignored: {} -> {} ({})\n  {}\n",
-        palette.paint("1", heading),
-        burndown.base_score,
-        burndown.current_score,
-        palette.delta(burndown.score_delta, 0, true),
-        burndown.base_blocking,
-        burndown.current_blocking,
-        palette.delta(burndown.blocking_delta, 0, false),
-        burndown.base_review,
-        burndown.current_review,
-        palette.delta(burndown.review_delta, 0, false),
-        burndown.base_ignored,
-        burndown.current_ignored,
-        palette.delta(burndown.ignored_delta, 0, false),
-        format_burn_rate_line(burndown, palette),
-    );
+    let _ = writeln!(output, "\n{}", palette.paint("1", heading));
+    if palette.color {
+        append_burndown_bullets(output, burndown, palette);
+    } else {
+        let _ = write!(
+            output,
+            "  Score: {} -> {} ({}) · Blockers: {} -> {} ({}) · Review: {} -> {} ({}) · Ignored: {} -> {} ({})\n  {}\n",
+            burndown.base_score,
+            burndown.current_score,
+            palette.delta(burndown.score_delta, 0, true),
+            burndown.base_blocking,
+            burndown.current_blocking,
+            palette.delta(burndown.blocking_delta, 0, false),
+            burndown.base_review,
+            burndown.current_review,
+            palette.delta(burndown.review_delta, 0, false),
+            burndown.base_ignored,
+            burndown.current_ignored,
+            palette.delta(burndown.ignored_delta, 0, false),
+            format_burn_rate_line(burndown, palette),
+        );
+    }
     if burndown.smell_deltas.is_empty() {
         return;
     }
@@ -4192,6 +4340,8 @@ mod tests {
         );
         let table = to_table(&report, false);
         assert!(table.contains("Filter: bloaters\n"), "{table}");
+        assert!(table.contains("(filter: bloaters)"), "{table}");
+        assert!(table.contains("smells init --hook --bloaters"), "{table}");
         assert_eq!(to_json(&report)["filter"], "bloaters");
         // Filtered doctor runs must never seed `.git/smells/burn-rate.jsonl`.
         assert!(!dir.join(".git/smells/burn-rate.jsonl").exists());
@@ -4218,5 +4368,94 @@ mod tests {
         assert_eq!(single_diag.blocking_findings, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_table_wraps_governance_lines_and_renders_colored_burndown_bullets() {
+        let wrapped = wrap_hanging(
+            "first second third fourth fifth sixth seventh eighth ninth tenth",
+            36,
+            8,
+        );
+        assert_eq!(
+            wrapped,
+            "first second third fourth fifth\n        sixth seventh eighth ninth tenth"
+        );
+        assert_eq!(wrap_hanging("short text", 36, 8), "short text");
+        let mut bd = empty_burndown("HEAD~1", true);
+        bd.base_commit = "abcdef1234".into();
+        bd.base_score = 60;
+        bd.current_score = 80;
+        bd.score_delta = 20;
+        bd.base_blocking = 4;
+        bd.current_blocking = 2;
+        bd.blocking_delta = -2;
+        bd.base_review = 5;
+        bd.current_review = 3;
+        bd.review_delta = -2;
+        bd.base_ignored = 2;
+        bd.current_ignored = 1;
+        bd.ignored_delta = -1;
+        bd.base_files = 10;
+        bd.current_files = 12;
+        bd.commits_elapsed = 2;
+        let bd_report = DoctorReport {
+            checks: vec![check(
+                "coverage",
+                Status::Warn,
+                "a very long governance check description that definitely exceeds ninety-six columns in a terminal window",
+            )],
+            burndown: Some(bd),
+            ..DoctorReport::default()
+        };
+        let colored = to_table(&bd_report, true);
+        assert!(colored.contains("\n              columns"), "{colored}");
+        assert!(colored.contains("•\x1b[0m Score"), "{colored}");
+        assert!(colored.contains("•\x1b[0m Blockers 4 -> 2"), "{colored}");
+        assert!(colored.contains("•\x1b[0m Ignored  2 -> 1"), "{colored}");
+        assert!(colored.contains("•\x1b[0m Files    10 -> 12"), "{colored}");
+        assert!(colored.contains("\x1b[32mImproving\x1b[0m"), "{colored}");
+
+        // Ignored and Files bullets appear only when non-zero/changed, and all trend colors match.
+        let mut minimal = empty_burndown("HEAD~1", true);
+        minimal.base_commit = "abcdef1234".into();
+        minimal.current_files = 5; // base_files == 0 must NOT show Files bullet.
+        let steady = to_table(
+            &DoctorReport {
+                burndown: Some(minimal),
+                ..DoctorReport::default()
+            },
+            true,
+        );
+        assert!(!steady.contains("Ignored"), "{steady}");
+        assert!(!steady.contains("Files"), "{steady}");
+        assert!(steady.contains("\x1b[2mHolding steady\x1b[0m"), "{steady}");
+
+        let mut base_only_ignored = empty_burndown("HEAD~1", true);
+        base_only_ignored.base_ignored = 1;
+        base_only_ignored.blocking_delta = 1;
+        let regressed = to_table(
+            &DoctorReport {
+                burndown: Some(base_only_ignored),
+                ..DoctorReport::default()
+            },
+            true,
+        );
+        assert!(regressed.contains("Ignored  1 -> 0"), "{regressed}");
+        assert!(
+            regressed.contains("\x1b[31mGrowing debt\x1b[0m"),
+            "{regressed}"
+        );
+
+        let mut curr_only_ignored = empty_burndown("HEAD~1", true);
+        curr_only_ignored.current_ignored = 1;
+        let curr_ign = to_table(
+            &DoctorReport {
+                burndown: Some(curr_only_ignored),
+                ..DoctorReport::default()
+            },
+            true,
+        );
+        assert!(curr_ign.contains("Ignored  0 -> 1"), "{curr_ign}");
     }
 }

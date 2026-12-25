@@ -186,6 +186,55 @@ impl SelectionOptions {
     }
 }
 
+/// Levenshtein edit distance between two ASCII/UTF-8 strings.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right_chars: Vec<char> = right.chars().collect();
+    let mut prev: Vec<usize> = (0..=right_chars.len()).collect();
+    let mut curr = vec![0; right_chars.len() + 1];
+    for (row, lc) in left.chars().enumerate() {
+        curr[0] = row + 1;
+        for (col, &rc) in right_chars.iter().enumerate() {
+            let cost = usize::from(lc != rc);
+            curr[col + 1] = (prev[col + 1] + 1).min(curr[col] + 1).min(prev[col] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[right_chars.len()]
+}
+
+/// Closest non-identical candidate within a conservative typo budget, for "did you mean?" hints.
+pub(crate) fn closest_match<'a>(
+    input: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let needle = input.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let max_distance = (needle.len() / 2 + 1).min(3);
+    let mut best: Option<(&'a str, usize)> = None;
+    for candidate in candidates {
+        let lower = candidate.to_ascii_lowercase();
+        if lower == needle {
+            continue;
+        }
+        let distance = edit_distance(&needle, &lower);
+        if distance <= max_distance && best.is_none_or(|(_, best_dist)| distance < best_dist) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+const CANONICAL_CATEGORIES: [&str; 6] = [
+    "bloaters",
+    "oo-abusers",
+    "object-orientation-abusers",
+    "change-preventers",
+    "dispensables",
+    "couplers",
+];
+
 pub(crate) fn canonical_category(name: &str) -> Result<&'static str, String> {
     match name.trim().to_ascii_lowercase().as_str() {
         "bloaters" => Ok("bloaters"),
@@ -193,9 +242,14 @@ pub(crate) fn canonical_category(name: &str) -> Result<&'static str, String> {
         "change-preventers" => Ok("change-preventers"),
         "dispensables" => Ok("dispensables"),
         "couplers" => Ok("couplers"),
-        _ => Err(format!(
-            "unknown category `{name}`; choose bloaters, oo-abusers (object-orientation-abusers), change-preventers, dispensables, or couplers"
-        )),
+        _ => {
+            let suggestion = closest_match(name, CANONICAL_CATEGORIES)
+                .map(|hint| format!("; did you mean `{hint}`?"))
+                .unwrap_or_default();
+            Err(format!(
+                "unknown category `{name}`{suggestion} (choose bloaters, oo-abusers, change-preventers, dispensables, or couplers)"
+            ))
+        }
     }
 }
 
@@ -871,8 +925,12 @@ fn validate_selection_options(options: &SelectionOptions) -> Result<(), String> 
 fn validate_smell_names(names: &BTreeSet<String>, registry: &Registry) -> Result<(), String> {
     for name in names {
         if !registry.smells.iter().any(|smell| smell.id == *name) {
+            let suggestion =
+                closest_match(name, registry.smells.iter().map(|smell| smell.id.as_str()))
+                    .map(|hint| format!("; did you mean `{hint}`?"))
+                    .unwrap_or_default();
             return Err(format!(
-                "unknown smell `{name}`; run `smells --help` to see all 23 canonical smells"
+                "unknown smell `{name}`{suggestion}; run `smells catalog` to see all 23 canonical smells"
             ));
         }
     }
@@ -1647,6 +1705,30 @@ mod tests {
             canonical_category("bogus")
                 .unwrap_err()
                 .contains("unknown category")
+        );
+        assert!(
+            canonical_category("bloater")
+                .unwrap_err()
+                .contains("did you mean `bloaters`?")
+        );
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("abcd", "ab"), 2);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(closest_match("", ["bloaters"]), None);
+        assert_eq!(closest_match("bloaters", ["bloaters"]), None);
+        assert_eq!(closest_match("a", ["abc", "ab"]), Some("ab"));
+        assert_eq!(closest_match("ab", ["abxyz"]), None);
+        assert_eq!(closest_match("ab", ["abxy"]), Some("abxy"));
+        assert_eq!(closest_match("abcd", ["abxx", "abcx"]), Some("abcx"));
+        assert_eq!(closest_match("ab", ["ac", "ad"]), Some("ac"));
+        assert_eq!(
+            closest_match("long-methd", ["long-method", "dead-code"]),
+            Some("long-method")
+        );
+        assert_eq!(
+            closest_match("zzzzzzzz", ["long-method", "dead-code"]),
+            None
         );
 
         assert_eq!(category_shorthand_flag("bloaters"), Some("--bloaters"));

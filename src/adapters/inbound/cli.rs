@@ -35,8 +35,9 @@ Commands:
   smells init               Set up quality-policy.json, .gitignore, and optional pre-commit hook
   smells doctor             Read-only health scorecard, governance preflight, and burn rate
   smells check              Enforce quality-policy.json on the repo or staged changes
+  smells catalog            List all 5 categories, 23 canonical smells, and their rule IDs
   smells policy show        Print resolved rules, active modes, and when-to-ignore guidance
-  smells policy upgrade     Update policy rule contracts to this scanner, keeping modes & thresholds
+  smells policy upgrade     Update policy rule contracts to this scanner, keeping modes & values
   smells contracts validate Validate quality-policy.json against the bundled rule-pack contract
   smells rules              Print the full rule-pack registry JSON
   smells --version          Print the scanner version
@@ -64,12 +65,13 @@ The 5 smell categories and 23 canonical smells:
 
 Filtering by category or smell (works with doctor, check, policy show, and init --hook):
   --bloaters | --oo-abusers | --change-preventers | --dispensables | --couplers
-  --category NAME           Filter to one or more categories (repeatable)
-  --smell NAME              Filter to one or more canonical smell IDs (repeatable)
+  --category NAME           Filter to one or more categories (repeatable; --category=NAME works)
+  --smell NAME              Filter to one or more canonical smell IDs (repeatable; --smell=NAME works)
+  --no-color                Disable ANSI terminal color (also respects NO_COLOR)
   Examples:
     smells doctor --bloaters
     smells check --bloaters --couplers
-    smells check --smell long-method --smell duplicate-code
+    smells check --smell=long-method --smell=duplicate-code
     smells init --hook --bloaters
 
 Anatomy of a finding & the Finding Log (smells-findings.log):
@@ -235,12 +237,24 @@ Examples:
   smells rules
   smells rules --rule-pack python-v1";
 
+const HELP_CATALOG: &str = "\
+smells catalog [--rule-pack rust-v1|python-v1|typescript-v1] [--no-color]
+
+Print all 5 smell categories, their CLI filter flags, all 23 canonical smell IDs,
+and the bundled rule IDs for a rule pack (defaults to rust-v1).
+
+Examples:
+  smells catalog
+  smells catalog --rule-pack python-v1
+  smells catalog --rule-pack typescript-v1";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HelpTopic {
     Overview,
     Init,
     Doctor,
     Check,
+    Catalog,
     PolicyShow,
     PolicyUpgrade,
     ContractsValidate,
@@ -252,6 +266,7 @@ fn help_topic(args: &[String]) -> HelpTopic {
         Some("init") => HelpTopic::Init,
         Some("doctor") => HelpTopic::Doctor,
         Some("check") => HelpTopic::Check,
+        Some("catalog") => HelpTopic::Catalog,
         Some("policy") if args.get(1).is_some_and(|word| word == "upgrade") => {
             HelpTopic::PolicyUpgrade
         }
@@ -268,6 +283,7 @@ fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Init => HELP_INIT,
         HelpTopic::Doctor => HELP_DOCTOR,
         HelpTopic::Check => HELP_CHECK,
+        HelpTopic::Catalog => HELP_CATALOG,
         HelpTopic::PolicyShow => HELP_POLICY_SHOW,
         HelpTopic::PolicyUpgrade => HELP_POLICY_UPGRADE,
         HelpTopic::ContractsValidate => HELP_CONTRACTS_VALIDATE,
@@ -275,10 +291,38 @@ fn help_text(topic: HelpTopic) -> &'static str {
     }
 }
 
+fn style_help_line(index: usize, line: &str) -> String {
+    if index == 0 {
+        return paint(true, "1;36", line);
+    }
+    let heading =
+        !line.is_empty() && !line.starts_with(' ') && (line.ends_with(':') || line.ends_with('?'));
+    if heading {
+        return paint(true, "1", line);
+    }
+    if line.starts_with("  --") {
+        return paint(true, "36", line);
+    }
+    line.to_string()
+}
+
+fn format_help(topic: HelpTopic, color: bool) -> String {
+    let text = help_text(topic);
+    if !color {
+        return text.to_string();
+    }
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| style_help_line(index, line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 enum Command {
     Help(HelpTopic),
     Version,
     Init(init::InitOptions),
+    Catalog(String),
     Rules(String),
     Validate(PathBuf),
     Show(ShowOptions),
@@ -377,13 +421,59 @@ struct PendingOptions {
     selection: policy::SelectionOptions,
 }
 
+const KNOWN_FLAGS: [&str; 29] = [
+    "--path",
+    "--policy",
+    "--base",
+    "--evidence",
+    "--coverage",
+    "--format",
+    "--report",
+    "--log",
+    "--group",
+    "--only-group",
+    "--no-group",
+    "--all-groups",
+    "--no-default-groups",
+    "--rule-pack",
+    "--category",
+    "--smell",
+    "--bloaters",
+    "--oo-abusers",
+    "--object-orientation-abusers",
+    "--change-preventers",
+    "--dispensables",
+    "--couplers",
+    "--staged",
+    "--no-prompt",
+    "--no-color",
+    "--hook",
+    "--force",
+    "--dry-run",
+    "--help",
+];
+
+fn unknown_option(flag: &str) -> String {
+    let suggestion = policy::closest_match(flag, KNOWN_FLAGS)
+        .map(|hint| format!("; did you mean `{hint}`?"))
+        .unwrap_or_default();
+    format!("unknown, repeated or invalid option: {flag}{suggestion}")
+}
+
+fn rule_pack_command(args: &[String], usage: &str) -> Result<String, String> {
+    match args {
+        [_] => Ok("rust-v1".into()),
+        [_, flag, value] if flag == "--rule-pack" => Ok(value.clone()),
+        _ => Err(usage.into()),
+    }
+}
+
 fn rules_command(args: &[String]) -> Result<Command, String> {
-    let rule_pack = match args {
-        [_] => "rust-v1",
-        [_, flag, value] if flag == "--rule-pack" => value,
-        _ => return Err("usage: smells rules [--rule-pack PACK]".into()),
-    };
-    Ok(Command::Rules(rule_pack.to_string()))
+    rule_pack_command(args, "usage: smells rules [--rule-pack PACK]").map(Command::Rules)
+}
+
+fn catalog_command(args: &[String]) -> Result<Command, String> {
+    rule_pack_command(args, "usage: smells catalog [--rule-pack PACK]").map(Command::Catalog)
 }
 
 fn set_option(
@@ -399,7 +489,7 @@ fn set_option(
         "--policy" => set_once(&mut options.policy_path, PathBuf::from(value), true, flag),
         "--base" => set_base_ref(&mut options.base_ref, value, contracts, flag),
         "--format" => set_format(&mut options.format, value, contracts, flag),
-        _ => Err(format!("unknown, repeated or invalid option: {flag}")),
+        _ => Err(unknown_option(flag)),
     }
 }
 
@@ -472,9 +562,13 @@ fn consume_operation_option(
     if !contracts && selection_flag(args, index, &mut options.selection)? {
         return Ok(());
     }
-    let value = args
-        .get(*index + 1)
-        .ok_or_else(|| format!("missing value for {flag}"))?;
+    let value = args.get(*index + 1).ok_or_else(|| {
+        if VALUE_OPTIONS.contains(&flag.as_str()) {
+            format!("missing value for {flag}")
+        } else {
+            unknown_option(flag)
+        }
+    })?;
     set_option(flag, value, contracts, options)?;
     *index += 2;
     Ok(())
@@ -707,13 +801,17 @@ fn consume_show_option(
         return Ok(());
     }
     let flag = &args[*index];
-    let value = args
-        .get(*index + 1)
-        .ok_or_else(|| format!("missing value for {flag}"))?;
+    let value = args.get(*index + 1).ok_or_else(|| {
+        if VALUE_OPTIONS.contains(&flag.as_str()) {
+            format!("missing value for {flag}")
+        } else {
+            unknown_option(flag)
+        }
+    })?;
     match flag.as_str() {
         "--policy" => set_once(policy_path, PathBuf::from(value), true, flag)?,
         "--format" => set_format(format, value, false, flag)?,
-        _ => return Err(format!("unknown, repeated or invalid option: {flag}")),
+        _ => return Err(unknown_option(flag)),
     }
     *index += 2;
     Ok(())
@@ -737,6 +835,35 @@ const VALUE_OPTIONS: [&str; 14] = [
     "--smell",
 ];
 
+/// Splits `--flag=value` tokens for known value flags and strips global `--no-color`,
+/// never modifying tokens that appear as the value of a preceding value option.
+fn normalize_args(args: &[String]) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(args.len());
+    let mut no_color = false;
+    let mut expect_value = false;
+    for arg in args {
+        if expect_value {
+            out.push(arg.clone());
+            expect_value = false;
+            continue;
+        }
+        if arg == "--no-color" {
+            no_color = true;
+            continue;
+        }
+        if let Some((flag, value)) = arg.split_once('=')
+            && VALUE_OPTIONS.contains(&flag)
+        {
+            out.push(flag.to_string());
+            out.push(value.to_string());
+            continue;
+        }
+        expect_value = VALUE_OPTIONS.contains(&arg.as_str());
+        out.push(arg.clone());
+    }
+    (out, no_color)
+}
+
 /// Whether `--help` or `-h` is given as an option, not as an option's value: in
 /// `smells check --path -h`, `-h` is the path to scan.
 fn wants_help(args: &[String]) -> bool {
@@ -748,7 +875,13 @@ fn wants_help(args: &[String]) -> bool {
     })
 }
 
+#[cfg(test)]
 fn command(args: &[String]) -> Result<Command, CommandError> {
+    let (normalized, _) = normalize_args(args);
+    parse_normalized_command(&normalized)
+}
+
+fn parse_normalized_command(args: &[String]) -> Result<Command, CommandError> {
     if args.is_empty() || wants_help(args) {
         return Ok(Command::Help(help_topic(args)));
     }
@@ -761,6 +894,7 @@ fn command(args: &[String]) -> Result<Command, CommandError> {
 fn subcommand(args: &[String]) -> Result<Command, CommandError> {
     match args[0].as_str() {
         "init" => init_command(args).map_err(CommandError::from),
+        "catalog" => catalog_command(args).map_err(CommandError::from),
         "rules" => rules_command(args).map_err(CommandError::from),
         "doctor" => doctor_command(args).map_err(CommandError::from),
         "check" => operation_command(args, false),
@@ -807,7 +941,7 @@ impl PendingUpgrade {
         let slot = match flag {
             "--path" => &mut self.root,
             "--policy" => &mut self.policy_path,
-            _ => return Err(format!("unknown, repeated or invalid option: {flag}")),
+            _ => return Err(unknown_option(flag)),
         };
         let (value, after) = after
             .split_first()
@@ -847,7 +981,7 @@ fn init_value_option(
     match flag {
         "--path" => set_once(&mut pending.path, PathBuf::from(value), true, flag),
         "--rule-pack" => set_once(&mut pending.rule_pack, value.to_string(), true, flag),
-        _ => Err(format!("unknown, repeated or invalid option: {flag}")),
+        _ => Err(unknown_option(flag)),
     }
 }
 
@@ -866,9 +1000,13 @@ fn init_command(args: &[String]) -> Result<Command, String> {
         if selection_flag(args, &mut index, &mut pending.selection)? {
             continue;
         }
-        let value = args
-            .get(index + 1)
-            .ok_or_else(|| format!("missing value for {flag}"))?;
+        let value = args.get(index + 1).ok_or_else(|| {
+            if VALUE_OPTIONS.contains(&flag.as_str()) {
+                format!("missing value for {flag}")
+            } else {
+                unknown_option(flag)
+            }
+        })?;
         init_value_option(flag, value, &mut pending)?;
         index += 2;
     }
@@ -903,7 +1041,7 @@ fn set_doctor_option(
         "--coverage" => set_once(&mut pending.coverage_path, PathBuf::from(value), true, flag),
         "--base" => set_base_ref(&mut pending.base_ref, value, false, flag),
         "--format" => set_format(&mut pending.format, value, false, flag),
-        _ => Err(format!("unknown, repeated or invalid option: {flag}")),
+        _ => Err(unknown_option(flag)),
     }
 }
 
@@ -926,9 +1064,13 @@ fn doctor_command(args: &[String]) -> Result<Command, String> {
         if selection_flag(args, &mut index, &mut pending.selection)? {
             continue;
         }
-        let value = args
-            .get(index + 1)
-            .ok_or_else(|| format!("missing value for {flag}"))?;
+        let value = args.get(index + 1).ok_or_else(|| {
+            if VALUE_OPTIONS.contains(&flag.as_str()) {
+                format!("missing value for {flag}")
+            } else {
+                unknown_option(flag)
+            }
+        })?;
         set_doctor_option(flag, value, &mut pending)?;
         index += 2;
     }
@@ -961,7 +1103,7 @@ fn color_enabled(is_tty: bool, no_color: bool, force: Option<&str>) -> bool {
     is_tty
 }
 
-fn run_doctor(options: &DoctorOptions) -> Result<u8, String> {
+fn run_doctor(options: &DoctorOptions, color: bool) -> Result<u8, String> {
     let coverage = Terminal::detect(options.format.as_deref(), options.no_prompt).coverage(
         options.coverage_path.as_deref(),
         &options.source,
@@ -982,7 +1124,7 @@ fn run_doctor(options: &DoctorOptions) -> Result<u8, String> {
             .map_err(|error| error.to_string())?;
         println!("{json}");
     } else {
-        print!("{}", doctor::to_table(&report, stdout_uses_color()));
+        print!("{}", doctor::to_table(&report, color));
     }
     Ok(doctor::exit_code(&report.checks))
 }
@@ -1149,7 +1291,11 @@ fn show_policy(options: &ShowOptions) -> Result<u8, String> {
     Ok(0)
 }
 
-fn emit_report(report: &mut report::Report, options: &CheckOptions) -> Result<usize, String> {
+fn emit_report(
+    report: &mut report::Report,
+    options: &CheckOptions,
+    color: bool,
+) -> Result<usize, String> {
     let saved_json_bytes = options
         .report_path
         .as_deref()
@@ -1179,6 +1325,7 @@ fn emit_report(report: &mut report::Report, options: &CheckOptions) -> Result<us
             log_path,
             options.report_path.as_deref(),
             options.selection.filter_label().as_deref(),
+            color,
         );
     }
     Ok(saved_json_bytes.unwrap_or(stdout_bytes))
@@ -1218,9 +1365,9 @@ fn attach_burn_rate(options: &CheckOptions, report: &mut report::Report) {
     report.burn_rate = burn_rate::track_check(root, report, staged);
 }
 
-fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
+fn check(options: &CheckOptions, scanner: &dyn Scanner, color: bool) -> Result<u8, String> {
     metrics::reset();
-    if skip_hook_scan(options)? {
+    if skip_hook_scan(options, color)? {
         return Ok(0);
     }
     let target = match options.source.as_deref() {
@@ -1238,12 +1385,12 @@ fn check(options: &CheckOptions, scanner: &dyn Scanner) -> Result<u8, String> {
     };
     let mut report = scanner.check(&request)?;
     attach_burn_rate(options, &mut report);
-    metrics::write(emit_report(&mut report, options)?)?;
+    metrics::write(emit_report(&mut report, options, color)?)?;
     Ok(report.exit())
 }
 
 /// Reports and records a skipped hook scan; `true` when the scan was skipped.
-fn skip_hook_scan(options: &CheckOptions) -> Result<bool, String> {
+fn skip_hook_scan(options: &CheckOptions, color: bool) -> Result<bool, String> {
     let Some(changes) = skippable_hook_commit(options)? else {
         return Ok(false);
     };
@@ -1258,7 +1405,7 @@ fn skip_hook_scan(options: &CheckOptions) -> Result<bool, String> {
         fs::write(path, format!("{line}\n"))
             .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     }
-    println!("{}", style_skip_line(&line, stdout_uses_color()));
+    println!("{}", style_skip_line(&line, color));
     Ok(true)
 }
 
@@ -1475,6 +1622,19 @@ fn issues_heading(counts: VerdictCounts, shown: usize, color: bool) -> String {
     paint(color, "1", &format!("{label} (showing {shown} of {total})"))
 }
 
+/// Splits a finding detail like `Long Parameter List ('checkout': metric 8, matches > 7)`
+/// into a concise title and a metric note.
+fn split_issue_detail(detail: &str) -> (String, Option<&str>) {
+    let Some((smell, rest)) = detail.split_once(" (`") else {
+        return (detail.to_string(), None);
+    };
+    let Some((symbol, metric)) = rest.split_once("`: ") else {
+        return (detail.to_string(), None);
+    };
+    let metric = metric.strip_suffix(')').unwrap_or(metric);
+    (format!("{smell} (`{symbol}`)"), Some(metric))
+}
+
 fn style_issue_line(issue: &str, color: bool) -> String {
     if !color {
         return format!("  {issue}");
@@ -1484,15 +1644,111 @@ fn style_issue_line(issue: &str, color: bool) -> String {
     };
     let parts: Vec<&str> = head.split(" | ").collect();
     if parts.len() == 4 {
+        let (title, metric) = split_issue_detail(detail);
+        let second = match metric {
+            Some(metric) => format!(
+                "{} · {} · {metric}",
+                paint(true, "31", parts[1]),
+                paint(true, "33", parts[2])
+            ),
+            None => format!(
+                "{} · {}",
+                paint(true, "31", parts[1]),
+                paint(true, "33", parts[2])
+            ),
+        };
         return format!(
-            "  {} | {} | {} | {} — {detail}",
+            "  {}  {}  {}\n           {}",
             paint(true, "1;31", parts[0]),
-            paint(true, "31", parts[1]),
-            paint(true, "33", parts[2]),
             paint(true, "36", parts[3]),
+            paint(true, "1", &title),
+            second,
         );
     }
     format!("  {} — {detail}", paint(true, "1;31", head))
+}
+
+fn format_tty_summary_line(report: &report::Report) -> String {
+    let mut line = format!(
+        "Summary: {} blocking · {} review · {} ignored · {} errors",
+        report.summary.blocking_findings,
+        report.summary.review_signals,
+        report.summary.ignored_findings,
+        report.summary.error_count,
+    );
+    if let Some(ratchet) = &report.ratchet {
+        let _ = write!(
+            line,
+            " · base {} ({} legacy unchanged, delta {:+})",
+            ratchet.reference_ref, ratchet.legacy_within_envelope, ratchet.burndown_delta
+        );
+    }
+    line
+}
+
+fn blocked_next_step_hint(report: &report::Report) -> Option<&'static str> {
+    if report.summary.blocking_findings == 0 {
+        return None;
+    }
+    if report.ratchet.is_some() {
+        Some("Next: fix and re-stage, or check valid ignore rules with `smells policy show`.")
+    } else {
+        Some("Next: fix the blockers above, or check valid ignore rules with `smells policy show`.")
+    }
+}
+
+fn append_hook_footer(
+    out: &mut String,
+    report: &report::Report,
+    log_path: &std::path::Path,
+    report_path: Option<&std::path::Path>,
+    color: bool,
+) {
+    if color {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            paint(true, "2", &format_tty_summary_line(report))
+        );
+        if let Some(hint) = blocked_next_step_hint(report) {
+            let _ = writeln!(out, "{}", paint(true, "33", hint));
+        }
+    } else {
+        let summary_line = format!(
+            "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
+            report.summary.verdict,
+            report.summary.matched_findings,
+            report.summary.blocking_findings,
+            report.summary.ignored_findings,
+            report.summary.review_signals,
+            report.summary.error_count,
+            report::ratchet_summary_note(report),
+        );
+        let _ = writeln!(out, "\n{summary_line}");
+    }
+    let _ = writeln!(
+        out,
+        "{} {}",
+        paint(color, "1", "Finding Log:"),
+        paint(color, "36", &log_path.display().to_string())
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        paint(
+            color,
+            "2",
+            "Start at the Issue Index, then read every referenced detail."
+        )
+    );
+    if let Some(path) = report_path {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            paint(color, "1", "JSON Evidence Report:"),
+            paint(color, "36", &path.display().to_string())
+        );
+    }
 }
 
 fn format_hook_summary(
@@ -1543,40 +1799,7 @@ fn format_hook_summary(
             );
         }
     }
-    let summary_line = format!(
-        "Scan summary | verdict: {} | findings: {} | blocking: {} | ignored: {} | review: {} | errors: {}{}",
-        report.summary.verdict,
-        report.summary.matched_findings,
-        report.summary.blocking_findings,
-        report.summary.ignored_findings,
-        report.summary.review_signals,
-        report.summary.error_count,
-        report::ratchet_summary_note(report),
-    );
-    let _ = writeln!(out, "\n{}", paint(color, "2", &summary_line));
-    let _ = writeln!(
-        out,
-        "{} {}",
-        paint(color, "1", "Finding Log:"),
-        paint(color, "36", &log_path.display().to_string())
-    );
-    let _ = writeln!(
-        out,
-        "{}",
-        paint(
-            color,
-            "2",
-            "Start at the Issue Index, then read every referenced detail."
-        )
-    );
-    if let Some(path) = report_path {
-        let _ = writeln!(
-            out,
-            "{} {}",
-            paint(color, "1", "JSON Evidence Report:"),
-            paint(color, "36", &path.display().to_string())
-        );
-    }
+    append_hook_footer(&mut out, report, log_path, report_path, color);
     out
 }
 
@@ -1585,10 +1808,11 @@ fn print_hook_summary(
     log_path: &std::path::Path,
     report_path: Option<&std::path::Path>,
     filter: Option<&str>,
+    color: bool,
 ) {
     print!(
         "{}",
-        format_hook_summary(report, log_path, report_path, filter, stdout_uses_color())
+        format_hook_summary(report, log_path, report_path, filter, color)
     );
 }
 
@@ -1651,6 +1875,108 @@ fn write_finding_log(report: &report::Report, path: &std::path::Path) -> Result<
         .map_err(|error| format!("cannot write finding log {}: {error}", path.display()))
 }
 
+fn append_catalog_smell(
+    out: &mut String,
+    smell: &policy::Smell,
+    language: &str,
+    id_width: usize,
+    color: bool,
+) {
+    let rules_text = if smell.rules.is_empty() {
+        format!("not applicable in {language}")
+    } else {
+        smell.rules.join(", ")
+    };
+    let rules_styled = paint(color, "2", &rules_text);
+    if smell.id.len() <= id_width && smell.rules.len() <= 1 {
+        let _ = writeln!(
+            out,
+            "  {}  {}  {rules_styled}",
+            paint(color, "33", &format!("{:<id_width$}", smell.id)),
+            smell.name
+        );
+    } else if smell.id.len() <= id_width {
+        let _ = writeln!(
+            out,
+            "  {}  {}\n    {rules_styled}",
+            paint(color, "33", &format!("{:<id_width$}", smell.id)),
+            smell.name
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {}  {}\n    {rules_styled}",
+            paint(color, "33", &smell.id),
+            smell.name
+        );
+    }
+}
+
+fn format_catalog(rule_pack: &str, color: bool) -> Result<String, String> {
+    let registry = policy::registry(rule_pack)?;
+    let categories: [(&str, &str, &str); 5] = [
+        ("bloaters", "Bloaters", "--bloaters"),
+        (
+            "object-orientation-abusers",
+            "Object-Orientation Abusers",
+            "--oo-abusers",
+        ),
+        (
+            "change-preventers",
+            "Change Preventers",
+            "--change-preventers",
+        ),
+        ("dispensables", "Dispensables", "--dispensables"),
+        ("couplers", "Couplers", "--couplers"),
+    ];
+    let mut out = format!(
+        "{}\n{}\n",
+        paint(
+            color,
+            "1;36",
+            &format!(
+                "smells catalog ({} · {} · {} smells)",
+                registry.rule_pack,
+                registry.language,
+                registry.smells.len()
+            )
+        ),
+        paint(
+            color,
+            "2",
+            "Filter any command with category flags or --smell <id>."
+        )
+    );
+    for (category_id, title, flag) in categories {
+        let items: Vec<&policy::Smell> = registry
+            .smells
+            .iter()
+            .filter(|smell| smell.category == category_id)
+            .collect();
+        let id_width = items
+            .iter()
+            .map(|smell| smell.id.len())
+            .filter(|&len| len <= 32)
+            .max()
+            .unwrap_or(20);
+        let _ = writeln!(
+            out,
+            "\n{} {}",
+            paint(color, "1", title),
+            paint(color, "36", &format!("({flag})"))
+        );
+        for smell in items {
+            append_catalog_smell(&mut out, smell, &registry.language, id_width, color);
+        }
+    }
+    Ok(out)
+}
+
+fn run_catalog(rule_pack: &str, color: bool) -> Result<u8, String> {
+    print!("{}", format_catalog(rule_pack, color)?);
+    Ok(0)
+}
+
 fn run_rules(rule_pack: &str) -> Result<u8, String> {
     let _registry = policy::registry(rule_pack)?;
     println!("{}", policy::registry_json(rule_pack)?.trim());
@@ -1658,27 +1984,41 @@ fn run_rules(rule_pack: &str) -> Result<u8, String> {
 }
 
 pub(crate) fn run(args: &[String], scanner: &dyn Scanner) -> Result<u8, String> {
-    let parsed = command(args).map_err(CommandError::into_message)?;
-    execute(parsed, scanner)
+    let (normalized, no_color) = normalize_args(args);
+    let color = !no_color && stdout_uses_color();
+    let parsed = parse_normalized_command(&normalized).map_err(CommandError::into_message)?;
+    execute(parsed, scanner, color)
 }
 
-fn execute(parsed: Command, scanner: &dyn Scanner) -> Result<u8, String> {
+fn execute(parsed: Command, scanner: &dyn Scanner, color: bool) -> Result<u8, String> {
     match parsed {
         Command::Help(topic) => {
-            println!("{}", help_text(topic));
+            println!("{}", format_help(topic, color));
             Ok(0)
         }
         Command::Version => {
             println!("smells {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        Command::Init(options) => init::run(&options),
+        Command::Init(options) => init::run(&options, color),
+        Command::Catalog(rule_pack) => run_catalog(&rule_pack, color),
         Command::Rules(rule_pack) => run_rules(&rule_pack),
+        other => execute_policy_or_scan(other, scanner, color),
+    }
+}
+
+fn execute_policy_or_scan(
+    parsed: Command,
+    scanner: &dyn Scanner,
+    color: bool,
+) -> Result<u8, String> {
+    match parsed {
         Command::Validate(policy_path) => validate_contracts(&policy_path),
         Command::Show(options) => show_policy(&options),
         Command::Upgrade(options) => policy_upgrade::run(&options.policy_path, options.dry_run),
-        Command::Check(options) => check(&options, scanner),
-        Command::Doctor(options) => run_doctor(&options),
+        Command::Check(options) => check(&options, scanner, color),
+        Command::Doctor(options) => run_doctor(&options, color),
+        _ => unreachable!("handled in execute"),
     }
 }
 
@@ -1934,6 +2274,16 @@ mod tests {
                 vec!["policy", "show", "--help"],
                 HelpTopic::PolicyShow,
                 "smells policy show",
+            ),
+            (
+                vec!["policy", "upgrade", "--help"],
+                HelpTopic::PolicyUpgrade,
+                "smells policy upgrade",
+            ),
+            (
+                vec!["catalog", "--help"],
+                HelpTopic::Catalog,
+                "smells catalog",
             ),
             (
                 vec!["contracts", "validate", "--help"],
@@ -2456,6 +2806,10 @@ mod tests {
             many_err.contains("  +2 more in the Finding Log\n"),
             "{many_err}"
         );
+    }
+
+    #[test]
+    fn style_issue_and_skip_lines_handle_two_line_tty_cards_and_fallbacks() {
         let styled_issue = style_issue_line(
             "F000001 | blocking | rust.function_lines | src/lib.rs:10:1 — Long Method (`f`: function lines 120, matches > 100)",
             true,
@@ -2468,6 +2822,17 @@ mod tests {
             styled_issue.contains("\x1b[36msrc/lib.rs:10:1\x1b[0m"),
             "{styled_issue}"
         );
+        assert!(styled_issue.contains("Long Method (`f`)"), "{styled_issue}");
+        assert!(styled_issue.contains("\n           "), "{styled_issue}");
+        assert!(
+            styled_issue.contains("function lines 120, matches > 100"),
+            "{styled_issue}"
+        );
+        let err_issue = style_issue_line(
+            "E000001 | scanner_error | scanner | src/lib.rs:1:1 — syntax error",
+            true,
+        );
+        assert!(err_issue.contains("syntax error"), "{err_issue}");
         assert_eq!(style_issue_line("raw", true), "  \x1b[1;31mraw\x1b[0m");
         assert_eq!(
             style_issue_line("head — tail", true),
@@ -2482,5 +2847,176 @@ mod tests {
             "\x1b[1;32m✓\x1b[0m \x1b[2msmells: scan skipped: ok\x1b[0m"
         );
         assert_eq!(style_skip_line("plain", true), "plain");
+    }
+
+    #[test]
+    fn tty_footer_summarizes_blockers_and_ratchet_next_step_hints() {
+        let policy_text = include_str!("../../../examples/quality-policy.json");
+        let registry = policy::registry_for_policy(policy_text).unwrap();
+        let policy = policy::parse(policy_text, &registry).unwrap();
+        let mut report = report::Report::new(
+            &registry,
+            &policy,
+            "working_tree",
+            &[],
+            &crate::core::model::History::default(),
+        );
+        report.summary.blocking_findings = 2;
+        report.summary.error_count = 0;
+        let tty_blocked =
+            format_hook_summary(&report, Path::new("smells-findings.log"), None, None, true);
+        assert!(tty_blocked.contains("Summary: 2 blocking"), "{tty_blocked}");
+        assert!(
+            tty_blocked.contains("Next: fix the blockers above"),
+            "{tty_blocked}"
+        );
+        report.ratchet = Some(crate::core::ratchet::RatchetSummary {
+            reference_ref: "HEAD".into(),
+            reference_commit: "abcdef1".into(),
+            reference_blockers: 3,
+            candidate_blockers: 5,
+            regressed_blockers: 2,
+            legacy_within_envelope: 3,
+            reference_review: 1,
+            reference_comparable_review: 1,
+            legacy_review: 1,
+            legacy_review_keys: std::collections::BTreeSet::new(),
+            burndown_delta: 2,
+            reference_suppressions: 0,
+            candidate_suppressions: 0,
+            new_suppressions: 0,
+            suppression_guardrail_triggered: false,
+            policy_changed: false,
+            policy_weakened_rules: Vec::new(),
+        });
+        let tty_ratchet =
+            format_hook_summary(&report, Path::new("smells-findings.log"), None, None, true);
+        assert!(
+            tty_ratchet.contains("base HEAD (3 legacy unchanged, delta +2)"),
+            "{tty_ratchet}"
+        );
+        assert!(
+            tty_ratchet.contains("Next: fix and re-stage"),
+            "{tty_ratchet}"
+        );
+    }
+
+    #[test]
+    fn normalize_args_catalog_color_help_and_typo_hints_work_end_to_end() {
+        let (norm, no_color) = normalize_args(&arguments(&[
+            "check",
+            "--no-color",
+            "--smell=long-method",
+            "--policy=custom=v2.json",
+            "--path",
+            "--smell=literal",
+        ]));
+        assert!(no_color);
+        assert_eq!(
+            norm,
+            arguments(&[
+                "check",
+                "--smell",
+                "long-method",
+                "--policy",
+                "custom=v2.json",
+                "--path",
+                "--smell=literal",
+            ])
+        );
+        let Ok(Command::Check(parsed)) = command(&arguments(&[
+            "check",
+            "--policy=quality-policy.json",
+            "--smell=long-method",
+            "--category=bloaters",
+        ])) else {
+            panic!("--flag=value failed");
+        };
+        assert_eq!(parsed.selection.only_smells, vec!["long-method"]);
+        assert_eq!(parsed.selection.only_groups, vec!["bloaters"]);
+        assert!(!matches!(
+            command(&arguments(&[
+                "check",
+                "--path=-h",
+                "--policy=quality-policy.json"
+            ])),
+            Ok(Command::Help(_))
+        ));
+
+        let Err(typo) = command(&arguments(&["doctor", "--bloater"])) else {
+            panic!("doctor accepted --bloater");
+        };
+        assert!(
+            typo.to_string().contains("did you mean `--bloaters`?"),
+            "{typo}"
+        );
+        let no_hint = unknown_option("--totally-unrelated-xyz");
+        assert!(!no_hint.contains("did you mean"), "{no_hint}");
+
+        assert!(matches!(
+            command(&arguments(&["catalog"])),
+            Ok(Command::Catalog(ref pack)) if pack == "rust-v1"
+        ));
+        assert!(matches!(
+            command(&arguments(&["catalog", "--rule-pack=python-v1"])),
+            Ok(Command::Catalog(ref pack)) if pack == "python-v1"
+        ));
+        assert!(matches!(
+            command(&arguments(&["catalog", "--help"])),
+            Ok(Command::Help(HelpTopic::Catalog))
+        ));
+    }
+
+    #[test]
+    fn catalog_and_help_formatting_align_categories_and_style_every_line_kind() {
+        let cat_plain = format_catalog("rust-v1", false).unwrap();
+        assert!(cat_plain.contains("smells catalog (rust-v1"), "{cat_plain}");
+        assert!(
+            cat_plain.contains(
+                "  long-method          Long Method\n    rust.function_lines, rust.function_crap\n"
+            ),
+            "{cat_plain}"
+        );
+        assert!(
+            cat_plain
+                .contains("  long-parameter-list  Long Parameter List  rust.function_arguments\n"),
+            "{cat_plain}"
+        );
+        assert!(
+            cat_plain.contains("  refused-bequest    Refused Bequest  not applicable in rust\n"),
+            "{cat_plain}"
+        );
+        assert!(
+            cat_plain.contains("  alternative-classes-with-different-interfaces  Alternative Classes with Different Interfaces\n    rust.alternative_interfaces, rust.port_conformance\n"),
+            "{cat_plain}"
+        );
+        let bloaters_section = cat_plain
+            .split("Object-Orientation Abusers")
+            .next()
+            .unwrap();
+        assert!(
+            !bloaters_section.contains("feature-envy"),
+            "{bloaters_section}"
+        );
+        let cat_color = format_catalog("python-v1", true).unwrap();
+        assert!(
+            cat_color.contains("\x1b[1;36msmells catalog (python-v1"),
+            "{cat_color}"
+        );
+        assert_eq!(style_help_line(0, "title"), "\x1b[1;36mtitle\x1b[0m");
+        assert_eq!(style_help_line(1, ""), "");
+        assert_eq!(
+            style_help_line(1, "What is smells?"),
+            "\x1b[1mWhat is smells?\x1b[0m"
+        );
+        assert_eq!(style_help_line(1, "Commands:"), "\x1b[1mCommands:\x1b[0m");
+        assert_eq!(style_help_line(1, "  Indented:"), "  Indented:");
+        assert_eq!(
+            style_help_line(1, "  --bloaters"),
+            "\x1b[36m  --bloaters\x1b[0m"
+        );
+        assert_eq!(style_help_line(1, "plain text"), "plain text");
+        assert!(format_help(HelpTopic::Overview, true).contains("\x1b[1;36msmells"));
+        assert_eq!(format_help(HelpTopic::Catalog, false), HELP_CATALOG);
     }
 }

@@ -4,6 +4,23 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
+- CLI UI & DevX polish across all commands:
+  - Added `--flag=value` parsing for every value option (e.g.
+    `--smell=long-method`, `--category=bloaters`, `--path=services/api`),
+    a global `--no-color` flag alongside `NO_COLOR`, and Levenshtein
+    "did you mean?" typo suggestions for unknown flags, categories, and smells.
+  - Added `smells catalog [--rule-pack PACK]` to browse all 5 categories,
+    shorthand flags, 23 canonical smell IDs, and bundled rule IDs, plus TTY
+    color highlighting for `smells --help` and `smells init` (with dynamically
+    aligned `Next steps` comments and repo-relative paths).
+  - Upgraded `smells check` TTY output to 2-line finding cards (eliminating
+    mid-word line wrapping on 80–100 col terminals), a concise `Summary:`
+    footer, and a 1-line human `Next:` hint on blocked runs (keeping piped
+    output and `smells-findings.log` lossless and unchanged for scripts/agents).
+  - Upgraded `smells doctor` TTY output with hanging-indent wrapping in
+    `Setup & Governance`, filter-aware `policy` (`(filter: ...)`) and
+    `pre_commit_hook` suggestions, and unified multi-line bullets for
+    `Burndown` / `Maturation`.
 - Category and smell filtering now works consistently across `smells doctor`,
   `smells check`, `smells policy show`, and `smells init --hook`: pass category
   shorthands (`--bloaters`, `--oo-abusers` / `--object-orientation-abusers`,

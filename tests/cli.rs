@@ -5331,3 +5331,37 @@ fn category_and_smell_filters_work_across_doctor_check_and_init_hook() {
     assert_eq!(staged_bloater.status.code(), Some(1), "{staged_bloater:?}");
     assert!(String::from_utf8_lossy(&staged_bloater.stdout).contains("rust.function_arguments"));
 }
+
+#[test]
+fn cli_supports_equals_flags_no_color_catalog_and_typo_suggestions() {
+    let workspace = Workspace::new(
+        "pub fn wide(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8 {\n    a + b + c + d + e + f + g + h\n}\n",
+    );
+    let eq_check = workspace.command(&["check", "--smell=long-parameter-list", "--no-color"]);
+    assert_eq!(eq_check.status.code(), Some(1), "{eq_check:?}");
+    let stdout = String::from_utf8_lossy(&eq_check.stdout);
+    assert!(stdout.contains("rust.function_arguments"), "{stdout}");
+    assert!(!stdout.contains("\x1b["), "{stdout}");
+
+    let cat = workspace.command(&["catalog", "--rule-pack=python-v1"]);
+    assert_eq!(cat.status.code(), Some(0), "{cat:?}");
+    let cat_stdout = String::from_utf8_lossy(&cat.stdout);
+    assert!(
+        cat_stdout.contains("smells catalog (python-v1") && cat_stdout.contains("long-method"),
+        "{cat_stdout}"
+    );
+
+    let flag_typo = workspace.command(&["check", "--bloater"]);
+    assert_eq!(flag_typo.status.code(), Some(2), "{flag_typo:?}");
+    assert!(
+        String::from_utf8_lossy(&flag_typo.stderr).contains("did you mean `--bloaters`?"),
+        "{flag_typo:?}"
+    );
+
+    let smell_typo = workspace.command(&["check", "--smell=long-methd"]);
+    assert_eq!(smell_typo.status.code(), Some(2), "{smell_typo:?}");
+    assert!(
+        String::from_utf8_lossy(&smell_typo.stderr).contains("did you mean `long-method`?"),
+        "{smell_typo:?}"
+    );
+}
