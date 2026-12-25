@@ -1,8 +1,10 @@
 use super::extract::extract_facts;
+#[cfg(unix)]
+use super::{AsRawFd, CString, FromRawFd, OpenOptionsExt, OsStr, OsStrExt, OsString};
 use super::{
-    AsRawFd, AtomicUsize, CString, Counter, Deserialize, Facts, File, FromRawFd, OnceLock,
-    OpenOptions, OpenOptionsExt, Ordering, OsStr, OsStrExt, OsString, ParserPool, Path, PathBuf,
-    Registry, RuleNeeds, Serialize, SourceError, SourceStats, Write, fs, metrics, parse_source,
+    AtomicUsize, Counter, Deserialize, Facts, File, OnceLock, OpenOptions, Ordering, ParserPool,
+    Path, PathBuf, Registry, RuleNeeds, Serialize, SourceError, SourceStats, Write, fs, metrics,
+    parse_source,
 };
 
 #[cfg(unix)]
