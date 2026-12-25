@@ -67,15 +67,25 @@ smells check --base origin/main
 ```
 
 ```text
-Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy blocking smell(s) unchanged; 1 review, 0 ignored).
-Lifetime burn rate (since adoption 56e1659, across 12 commits (33d)): Blockers 70 -> 30 (-40, -57%) · Review 1 -> 1 (+0) · Improving · ~3.3 blockers burned/commit (~8.5/week) · ~9 commits to 0 blockers at this pace
-Scan summary | verdict: blocked_by_required_patterns | findings: 2 | blocking: 1 | ignored: 0 | review: 1 | errors: 0 | base: origin/main | legacy: 0 | legacy_review: 0 | delta: +1 | new_ignores: 0
-  F000001 | blocking | python.function_arguments | orders.py:1:1 — Long Parameter List (`publish`: parameter count 8, matches > 7)
+✗ Blocked: 1 new or worsened blocking smell(s) since origin/main (0 legacy blocking smell(s) unchanged; 1 review, 0 ignored).
+
+Lifetime burn rate (since adoption 56e1659, across 12 commits (33d))
+  • Blockers 70 -> 30 (-40, -57%)
+  • Review   1 -> 1 (+0)
+  • Trend    Improving · ~3.3 blockers burned/commit (~8.5/week) · ~9 commits to 0 blockers at this pace
+
+Blocking findings (showing 1 of 1)
+  F000001  orders.py:1:1  Long Parameter List (`publish`)
+           blocking · python.function_arguments · parameter count 8, matches > 7
+
+Summary: 1 blocking · 1 review · 0 ignored · 0 errors · base origin/main (0 legacy unchanged, delta +1)
+Next: fix and re-stage, or check valid ignore rules with `smells policy show`.
 Finding Log: smells-findings.log
 Start at the Issue Index, then read every referenced detail.
 ```
 
-- Terminal output gives a plain-English verdict, lifetime repo-maturation burn rate (backed by an uncommitted local ledger in `.git/smells/burn-rate.jsonl`, read-only telemetry that never weakens gating), and names the smell, symbol, and limit on each blocker.
+- Terminal output gives a colored, spaced verdict, multi-line lifetime repo-maturation burn rate (backed by an uncommitted local ledger in `.git/smells/burn-rate.jsonl`, read-only telemetry that never weakens gating), 2-line finding cards, and a direct `Next:` hint on blockers (pass `--no-color` or set `NO_COLOR=1` for plain text; piped output keeps greppable single-line rows).
+- Scope any command (`doctor`, `check`, `policy show`, or `init --hook`) to specific categories or smells using `--bloaters`, `--oo-abusers`, `--change-preventers`, `--dispensables`, `--couplers`, `--category=NAME`, or `--smell=NAME` (e.g. `smells doctor --bloaters`, `smells check --smell=long-method`, `smells init --hook --bloaters`). All value flags accept `--flag=value` syntax.
 - `smells-findings.log` remains a complete, lossless log for coding agents—including a structured `Burn rate | ...` header line alongside raw evidence, contracts, source excerpts, and ignore guidance.
 - Leave off `--base` to check the whole repository. Without `--base`, `smells check` exits 1 on every blocking finding, including old ones; `smells doctor` reports the same findings but exits 0 because it is a health report, not the gate, and its next steps say so. `smells init` adds `smells-findings.log`, `smells-report.json`, and `lcov.info` to `.gitignore` automatically.
 
@@ -167,8 +177,9 @@ Not supported yet: Java, Kotlin, JavaScript, and JSX. `smells` complements your 
 | --- | --- |
 | `smells init` | Offline setup: writes starter `quality-policy.json`, scans with it (sizing `maximum_pairs`, excluding broken fixture folders, naming rules that cannot run yet), updates `.gitignore`, and installs pre-commit hook with `--hook` |
 | `smells doctor` | Zero-config health score, 5-category scorecard, smell table, burn rate & trend, setup checks, and next steps |
-| `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder) |
+| `smells check` | Scan the current folder (`--base REF` checks only changes; `--path DIR` scans another folder; filter with `--bloaters`, `--smell=...`, etc.) |
 | `smells check --staged --base HEAD` | Scan staged files before committing |
+| `smells catalog` | List all 5 smell categories, filter flags, 23 canonical smell IDs, and bundled rule IDs |
 | `smells policy show` | Show active rules and thresholds in your policy |
 | `smells policy upgrade` | Move your policy to this scanner's rule contracts, keeping your modes and parameter values (`--dry-run` previews) |
 | `smells contracts validate` | Validate your policy file |
