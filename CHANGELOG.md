@@ -4,7 +4,9 @@ All notable changes to Smells are recorded here. Release tags use `vMAJOR.MINOR.
 
 ## Unreleased
 
-- `smells doctor` reports non-UTF-8 source files and empty-corpus capture failures
+- `smells doctor` records the historical `base_files` count on backfilled base and
+  adoption snapshots in `.git/smells/burn-rate.jsonl` instead of the current file
+  count, and reports non-UTF-8 source files and empty-corpus capture failures
   under `✗ scan` rather than blaming `✗ policy`, and when a `scan` error is a
   `maximum_pairs` budget overrun its `Next steps` direct you to `smells init` (or
   raising `limits.maximum_pairs`) instead of parser-fixture exclusions.
